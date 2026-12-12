@@ -60,7 +60,7 @@ Commands run and their results (2026-12-12, Windows venv):
     Consequence at enable time: the carried 1h-era long (entry 60832)
     sits below its stop level ($53,647 at ATR14 3593, last close
     $47,567) and will ATR-exit on the next daily decision.
-- Desktop rebuild/repackage after commit (same pipeline as Sprint 18).
+- Desktop rebuilt/repackaged post-commit (PyInstaller engine + npm run dist); launch smoke: app starts, bundled engine /health 200, clean shutdown. Smoke also recorded the first atr_stop_exit decision on the carried position (intent risk_approved; fills on a later daily cycle).
 
 ## Deviations & follow-ups
 
