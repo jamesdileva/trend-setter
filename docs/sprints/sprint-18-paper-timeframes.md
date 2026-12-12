@@ -1,7 +1,7 @@
 # Sprint 18 — Paper timeframes (audit D-2)
 
 - **Roadmap sprint:** Post-roadmap follow-up to Sprint 17, driven by `claude-audit.md` finding D-2: only 5m/1h could actually run in paper; 4h/15m/1m saved configs idled silently. Audit §5e step 2.
-- **Status:** In progress
+- **Status:** Done
 - **Date:** 2026-12-12
 
 ## Goal
@@ -48,8 +48,14 @@ Commands run and their results (2026-12-12, Windows venv):
 - `python -m ruff check engine` — clean.
 - `python -m mypy engine/src` — clean (76 files).
 - `python scripts/repo_checks.py` — OK.
-- Desktop rebuild/repackage: see Deviations (artifact refreshed under
-  `apps/desktop/dist-packaged/win-unpacked/`).
+- Desktop rebuild/repackage (2026-12-12): stale generated dirs removed
+  (`app-release` 502 MB, `dist-build` 329 MB, PyInstaller work dirs;
+  `build/engine.spec`, `apps/desktop/build` icon assets, `node_modules`,
+  fresh `engine/dist` and `dist-packaged` kept). Engine rebuilt with
+  PyInstaller (`build/engine.spec`, frozen exe boots, `/health` 200),
+  desktop packaged with `npm run dist` (electron-builder → NSIS +
+  win-unpacked). Launch smoke: `dist-packaged/win-unpacked/trend-setter.exe`
+  starts, spawns the bundled engine (`/health` 200), shuts down cleanly.
 
 ## Deviations & follow-ups
 
