@@ -1,7 +1,7 @@
 # Sprint 17 — Audit correctness fixes (post-roadmap)
 
 - **Roadmap sprint:** Post-roadmap follow-up to Sprint 16, driven by `claude-audit.md` (adversarial audit, 2026-12-10) whose claims were re-verified against the codebase and re-run experiments in `audit_experiments/` before implementation.
-- **Status:** Done (pending CI)
+- **Status:** Done (CI green on `main`)
 - **Date:** 2026-12-12
 
 ## Goal
