@@ -47,6 +47,7 @@ class TestGranularity:
             "15m": "FIFTEEN_MINUTE",
             "1h": "ONE_HOUR",
             "4h": "FOUR_HOUR",
+            "1d": "ONE_DAY",
         }
 
     def test_seconds_match_the_verified_enum(self):

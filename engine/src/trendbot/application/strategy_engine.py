@@ -25,7 +25,7 @@ from trendbot.database.repositories import (
 from trendbot.database.session import Database
 from trendbot.market_data.granularity import granularity_for_timeframe, granularity_seconds
 from trendbot.strategies.base import Strategy
-from trendbot.strategies.config import STRATEGY_NAME, EmaRsiConfig
+from trendbot.strategies.config import STRATEGY_NAME, EmaRsiConfig, StrategyConfigError
 from trendbot.strategies.decisions import FLAT_POSITION, SignalType, StrategyDecision
 from trendbot.strategies.registry import get_strategy
 
@@ -56,6 +56,18 @@ class StrategyEngine:
         entry_window_candles: int = 4,
     ) -> dict[str, object]:
         """Validate and store a new active config version (plain errors on failure)."""
+        # Audit D-2: the active config drives live paper evaluation, whose
+        # finest candle is the 5-minute feed itself — a 1m config could
+        # never produce candles live and used to idle silently. Reject it
+        # here with a plain reason. Backtests over imported 1m history do
+        # not go through set_config and remain available.
+        if timeframe == "1m":
+            raise StrategyConfigError(
+                "Paper trading at 1m isn't available yet: the live feed "
+                "records 5-minute candles, so 1-minute candles can't be "
+                "derived live. Choose 5m, 15m, 1h, 4h, or 1d. "
+                "(1m remains available for backtests over imported history.)"
+            )
         config = EmaRsiConfig(
             product_id=product_id,
             timeframe=timeframe,

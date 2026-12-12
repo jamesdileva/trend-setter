@@ -1,17 +1,18 @@
 """Derived higher-timeframe candles from the live 5-minute feed.
 
 The live feed stores FIVE_MINUTE candles only (architecture.md §7). Strategy
-configs saved with a larger timeframe (e.g. 1h) need those buckets to exist
-before anything can evaluate them. This service derives ONE_HOUR candles from
-complete 5-minute candles via the shared, validated aggregation helper.
+configs saved with a larger timeframe (15m/1h/4h/1d) need those buckets to
+exist before anything can evaluate them. This service derives any whole
+multiple of the 5-minute source (Sprint 18, audit D-2) from complete
+5-minute candles via the shared, validated aggregation helper.
 
-Only fully complete hours are stored: ``upsert_many`` conflicts on the candle
-key and does nothing, so an incomplete hour stored today would block its
-complete replacement tomorrow. Late-arriving 5-minute candles (backfill) are
-picked up by rescanning the last ``RESCAN_HOURS`` buckets every cycle
-(audit D-1): previously the scan only moved forward from the latest stored
-hour, so an hour skipped while incomplete stayed a permanent hole once a
-later hour was stored.
+Only fully complete buckets are stored: ``upsert_many`` conflicts on the
+candle key and does nothing, so an incomplete bucket stored today would
+block its complete replacement tomorrow. Late-arriving 5-minute candles
+(backfill) are picked up by rescanning the last ``RESCAN_BUCKETS`` buckets
+every cycle (audit D-1): previously the scan only moved forward from the
+latest stored hour, so an hour skipped while incomplete stayed a permanent
+hole once a later hour was stored.
 """
 
 from __future__ import annotations
@@ -24,62 +25,89 @@ from trendbot.market_data.aggregate import aggregate_candles
 from trendbot.market_data.granularity import bucket_floor, granularity_seconds
 
 SOURCE_GRANULARITY = "FIVE_MINUTE"
+# Historical default target (kept for existing callers/tests).
 TARGET_GRANULARITY = "ONE_HOUR"
-MAX_CATCHUP_HOURS = 48
-SUBCANDLES_PER_HOUR = 12
-# Audit D-1: how far back each cycle looks for hours skipped while their
+# Every target the paper loop derives from the 5-minute feed (Sprint 18).
+# FIVE_MINUTE itself comes straight from the feed and needs no derivation;
+# ONE_MINUTE cannot be derived from 5-minute candles at all.
+DERIVABLE_TARGETS: tuple[str, ...] = (
+    "FIFTEEN_MINUTE",
+    "ONE_HOUR",
+    "FOUR_HOUR",
+    "ONE_DAY",
+)
+MAX_STORED_PER_CYCLE = 48
+MAX_CATCHUP_HOURS = MAX_STORED_PER_CYCLE  # historical alias (per-call cap)
+# Audit D-1: how far back each cycle looks for buckets skipped while their
 # 5-minute sub-candles were missing (bounded so the scan stays cheap).
-RESCAN_HOURS = 72
+# Counted in target buckets: 72 hours for ONE_HOUR, 72 days for ONE_DAY.
+RESCAN_BUCKETS = 72
+RESCAN_HOURS = RESCAN_BUCKETS  # historical alias
 
 
 class HourlyRollupService:
-    """Derive and store ONE_HOUR candles from stored FIVE_MINUTE candles."""
+    """Derive and store higher-timeframe candles from stored FIVE_MINUTE candles.
+
+    Historical name retained (Sprint 15 built the hourly derivation);
+    Sprint 18 generalized the target granularity.
+    """
 
     def __init__(self, database: Database) -> None:
         self._candles = CandleRepository(database)
 
-    def rollup(self, product_id: str, *, now: datetime | None = None) -> int:
-        """Store every newly complete hour. Returns the number stored.
+    def rollup(
+        self,
+        product_id: str,
+        *,
+        now: datetime | None = None,
+        target_granularity: str = TARGET_GRANULARITY,
+    ) -> int:
+        """Store every newly complete ``target_granularity`` bucket.
 
-        Hours are considered in ascending order, rescanning the last
-        ``RESCAN_HOURS`` buckets for holes (audit D-1) plus all forward
-        buckets after the latest stored hour, bounded by
-        ``MAX_CATCHUP_HOURS`` stores per call so a long outage catches up
-        over a few cycles instead of one burst.
+        Returns the number stored. Buckets are considered in ascending
+        order, rescanning the last ``RESCAN_BUCKETS`` buckets for holes
+        (audit D-1) plus all forward buckets after the latest stored one,
+        bounded by ``MAX_STORED_PER_CYCLE`` stores per call so a long
+        outage catches up over a few cycles instead of one burst.
+        Targets that are not a whole multiple of the 5-minute source
+        (including anything finer) store nothing.
         """
         moment = now or datetime.now(UTC)
         source_seconds = granularity_seconds(SOURCE_GRANULARITY)
-        hour_seconds = granularity_seconds(TARGET_GRANULARITY)
-        if hour_seconds % source_seconds != 0:
+        target_seconds = granularity_seconds(target_granularity)
+        if target_seconds <= source_seconds or target_seconds % source_seconds != 0:
             return 0
+        ratio = target_seconds // source_seconds
 
-        latest_stored = self._candles.latest_complete_start(product_id, TARGET_GRANULARITY)
+        latest_stored = self._candles.latest_complete_start(product_id, target_granularity)
         latest_source = self._candles.latest_complete_start(product_id, SOURCE_GRANULARITY)
         if latest_source is None:
             return 0
 
-        # A hour bucket is derivable when every one of its 5-minute candles
-        # is complete — the newest possible bucket ends at the floor of the
+        # A bucket is derivable when every one of its 5-minute candles is
+        # complete — the newest possible bucket ends at the floor of the
         # newest complete source candle.
         oldest_source = self._candles.oldest_start(product_id, SOURCE_GRANULARITY)
         if oldest_source is None:
             return 0
-        oldest_bucket = bucket_floor(oldest_source, hour_seconds)
+        oldest_bucket = bucket_floor(oldest_source, target_seconds)
         if latest_stored is None:
             first_candidate = oldest_bucket
         else:
-            rescan_start = latest_stored - timedelta(seconds=RESCAN_HOURS * hour_seconds)
+            rescan_start = latest_stored - timedelta(seconds=RESCAN_BUCKETS * target_seconds)
             first_candidate = max(oldest_bucket, rescan_start)
-        # The newest derivable hour is the bucket containing the newest
+        # The newest derivable bucket is the one containing the newest
         # complete 5-minute candle — but only when that bucket already has
-        # its twelfth (55-minute) sub-candle; otherwise the previous hour
-        # is the newest one we can fully cover.
-        newest_bucket = bucket_floor(latest_source, hour_seconds)
-        hour_fully_covered = latest_source == newest_bucket + timedelta(
-            seconds=hour_seconds - source_seconds
+        # its final sub-candle; otherwise the previous bucket is the newest
+        # one we can fully cover.
+        newest_bucket = bucket_floor(latest_source, target_seconds)
+        bucket_fully_covered = latest_source == newest_bucket + timedelta(
+            seconds=target_seconds - source_seconds
         )
         last_candidate = (
-            newest_bucket if hour_fully_covered else newest_bucket - timedelta(seconds=hour_seconds)
+            newest_bucket
+            if bucket_fully_covered
+            else newest_bucket - timedelta(seconds=target_seconds)
         )
 
         # Buckets already stored in the scan window are skipped; missing
@@ -89,17 +117,17 @@ class HourlyRollupService:
             candle.start_time
             for candle in self._candles.get_range(
                 product_id,
-                TARGET_GRANULARITY,
+                target_granularity,
                 first_candidate,
-                last_candidate + timedelta(seconds=hour_seconds),
+                last_candidate + timedelta(seconds=target_seconds),
             )
             if candle.is_complete
         }
 
         stored = 0
         bucket = first_candidate
-        while bucket <= last_candidate and stored < MAX_CATCHUP_HOURS:
-            window_end = bucket + timedelta(seconds=hour_seconds)
+        while bucket <= last_candidate and stored < MAX_STORED_PER_CYCLE:
+            window_end = bucket + timedelta(seconds=target_seconds)
             if bucket in already_stored:
                 bucket = window_end
                 continue
@@ -107,11 +135,11 @@ class HourlyRollupService:
                 product_id, SOURCE_GRANULARITY, bucket, window_end
             )
             complete_sub = [candle for candle in sub_candles if candle.is_complete]
-            if len(complete_sub) == SUBCANDLES_PER_HOUR:
+            if len(complete_sub) == ratio:
                 derived = aggregate_candles(
                     complete_sub,
                     from_granularity=SOURCE_GRANULARITY,
-                    to_granularity=TARGET_GRANULARITY,
+                    to_granularity=target_granularity,
                 )
                 complete = [
                     candle

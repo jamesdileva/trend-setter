@@ -143,6 +143,64 @@ class TestHourlyRollup:
         )
         assert len(repaired) == 1 and repaired[0].is_complete is True
 
+    def test_derives_fifteen_minute_and_four_hour_buckets(self, db):
+        # Sprint 18 (audit D-2): targets beyond ONE_HOUR derive from the
+        # same 5-minute feed; incomplete buckets are not stored.
+        repo = CandleRepository(db)
+        base = datetime(2026, 11, 16, 12, tzinfo=UTC)
+        # 48 five-minute candles = one complete FOUR_HOUR bucket (12:00).
+        fives = [
+            five_minute_candle(base + timedelta(minutes=5 * i)) for i in range(48)
+        ]
+        repo.upsert_many(fives, source="exchange")
+
+        service = HourlyRollupService(db)
+        assert service.rollup("BTC-USD", target_granularity="FIFTEEN_MINUTE") == 16
+        assert service.rollup("BTC-USD", target_granularity="FOUR_HOUR") == 1
+
+        quarters = repo.get_range(
+            "BTC-USD", "FIFTEEN_MINUTE", base, base + timedelta(hours=4)
+        )
+        assert len(quarters) == 16 and all(c.is_complete for c in quarters)
+        four = repo.get_range("BTC-USD", "FOUR_HOUR", base, base + timedelta(hours=4))
+        assert len(four) == 1 and four[0].is_complete is True
+        assert four[0].open == Decimal(100)
+
+    def test_derives_one_day_bucket_and_skips_incomplete_day(self, db):
+        repo = CandleRepository(db)
+        day = datetime(2026, 11, 16, tzinfo=UTC)
+        fives = [
+            five_minute_candle(day + timedelta(minutes=5 * i)) for i in range(288)
+        ]
+        repo.upsert_many(fives, source="exchange")
+
+        service = HourlyRollupService(db)
+        assert service.rollup("BTC-USD", target_granularity="ONE_DAY") == 1
+        derived = repo.get_range(
+            "BTC-USD", "ONE_DAY", day, day + timedelta(days=1)
+        )
+        assert len(derived) == 1 and derived[0].is_complete is True
+
+        # A day missing one sub-candle stores nothing (fresh product/day).
+        day2 = day + timedelta(days=1)
+        fives2 = [
+            five_minute_candle(day2 + timedelta(minutes=5 * i)) for i in range(287)
+        ]
+        repo.upsert_many(fives2, source="exchange")
+        assert service.rollup("BTC-USD", target_granularity="ONE_DAY") == 0
+        assert (
+            repo.get_range("BTC-USD", "ONE_DAY", day2, day2 + timedelta(days=1)) == []
+        )
+
+    def test_non_multiple_targets_store_nothing(self, db):
+        repo = CandleRepository(db)
+        hour = datetime(2026, 11, 16, 14, tzinfo=UTC)
+        repo.upsert_many(hour_candles(hour), source="exchange")
+        service = HourlyRollupService(db)
+        # Finer than the source (1m) and the source itself cannot derive.
+        assert service.rollup("BTC-USD", target_granularity="ONE_MINUTE") == 0
+        assert service.rollup("BTC-USD", target_granularity="FIVE_MINUTE") == 0
+
     def test_products_do_not_mix(self, db):
         repo = CandleRepository(db)
         hour = datetime(2026, 11, 16, 14, tzinfo=UTC)

@@ -24,7 +24,7 @@ from trendbot.market_data.importer import CandleImporter, ImportSummary
 from trendbot.market_data.source import build_fetch_page
 
 PRODUCTS = ("BTC-USD", "ETH-USD")
-TIMEFRAMES = ("1m", "5m", "15m", "1h", "4h")
+TIMEFRAMES = ("1m", "5m", "15m", "1h", "4h", "1d")
 
 
 def _parse_date(value: str) -> datetime:

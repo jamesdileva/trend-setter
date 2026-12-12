@@ -296,3 +296,70 @@ class TestManualEvaluateWithHoles:
         decision = engine.evaluate("BTC-USD", "1h")
         assert decision.signal in (SignalType.BUY, SignalType.SELL, SignalType.HOLD)
         assert decision.reason_code != "insufficient_history"
+
+
+class TestPaperTimeframes:
+    """Sprint 18 (audit D-2): derivable timeframes run live; 1m fails loudly."""
+
+    def test_set_config_rejects_1m_but_accepts_slow_timeframes(self, db):
+        from trendbot.strategies.config import StrategyConfigError
+
+        engine = StrategyEngine(db)
+        with pytest.raises(StrategyConfigError, match="1m"):
+            engine.set_config(product_id="BTC-USD", timeframe="1m")
+        for timeframe in ("5m", "15m", "1h", "4h", "1d"):
+            saved = engine.set_config(product_id="BTC-USD", timeframe=timeframe)
+            assert saved["config"]["timeframe"] == timeframe
+
+    def test_4h_config_derives_and_evaluates_from_5m_feed(self, db):
+        # 51 complete FOUR_HOUR buckets need 51*48 5-minute candles.
+        repo = CandleRepository(db)
+        StrategyEngine(db).set_config(product_id="BTC-USD", timeframe="4h")
+        start5 = datetime(2026, 1, 1, tzinfo=UTC)
+        fives = [
+            Candle(
+                product_id="BTC-USD",
+                granularity="FIVE_MINUTE",
+                start_time=start5 + timedelta(minutes=5 * i),
+                open=Decimal(100),
+                high=Decimal(101),
+                low=Decimal(99),
+                close=Decimal(100),
+                volume=Decimal(1),
+            )
+            for i in range(51 * 48)
+        ]
+        repo.upsert_many(fives, source="exchange")
+        clock = {"now": start5 + timedelta(hours=204, minutes=2)}
+        runner = make_runner(db, clock=clock)
+        runner.cycle()  # derives first 48 FOUR_HOUR buckets (per-cycle cap), seeds
+        runner.cycle()  # derives the rest, processes newest as live candle
+        runner.cycle()
+        derived = repo.get_range(
+            "BTC-USD", "FOUR_HOUR", start5, start5 + timedelta(hours=205)
+        )
+        assert len(derived) == 51
+        assert "config_error" not in runner.status.details
+        # Flat closes: a real no_crossover decision, not silent idle /
+        # insufficient_history.
+        assert runner.status.last_decision_reason == "no_crossover"
+
+    def test_1m_config_row_is_a_loud_error_not_silent_idle(self, db):
+        from trendbot.database.repositories import StrategyConfigRepository
+        from trendbot.strategies.config import EmaRsiConfig
+
+        config = EmaRsiConfig(product_id="BTC-USD", timeframe="1m")
+        StrategyConfigRepository(db).save_active(
+            name="ema_rsi_baseline",
+            config_json=config.to_dict(),
+            config_hash=config.config_hash(),
+        )
+        notifier = RecordingNotifier()
+        clock = {"now": START + 10 * HOURLY}
+        runner = make_runner(db, notifier=notifier, clock=clock)
+        runner.cycle()
+        assert runner.status.running is False
+        assert "1m" in runner.status.details["config_error"]
+        runner.cycle()  # second cycle must not re-notify the same config
+        problems = [p for p in notifier.problems if p[0] == "paper_config_error"]
+        assert len(problems) == 1

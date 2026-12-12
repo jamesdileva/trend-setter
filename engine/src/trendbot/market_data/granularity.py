@@ -2,9 +2,11 @@
 
 Facts pinned by Sprint 0 verification (``docs/coinbase-verification-checklist.md``,
 item 4): the REST candles endpoint accepts the granularity labels below, all
-five roadmap timeframes (1m/5m/15m/1h/4h) are natively supported —
-``FOUR_HOUR`` exists — so aggregation is only needed as the documented
-fallback for non-native combinations.
+roadmap timeframes (1m/5m/15m/1h/4h, plus 1d since Sprint 18) are natively
+supported — ``FOUR_HOUR`` and ``ONE_DAY`` exist — so aggregation is only
+needed as the documented fallback for non-native combinations. Live paper
+derives its timeframes from the 5-minute feed instead (see
+``market_data/rollup.py``); the finest derivable live timeframe is 5m itself.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ TIMEFRAME_GRANULARITY: dict[str, str] = {
     "15m": "FIFTEEN_MINUTE",
     "1h": "ONE_HOUR",
     "4h": "FOUR_HOUR",
+    "1d": "ONE_DAY",
 }
 
 # Verified lower interval used when a target timeframe needs aggregation.

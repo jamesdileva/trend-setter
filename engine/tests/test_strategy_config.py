@@ -23,7 +23,8 @@ class TestSupportedSets:
         assert SUPPORTED_PRODUCTS == ("BTC-USD", "ETH-USD")
 
     def test_supported_timeframes_match_architecture(self):
-        assert SUPPORTED_TIMEFRAMES == ("1m", "5m", "15m", "1h", "4h")
+        # 1d added in Sprint 18 (audit D-2 slow-timeframe support).
+        assert SUPPORTED_TIMEFRAMES == ("1m", "5m", "15m", "1h", "4h", "1d")
 
 
 class TestValidConfiguration:
@@ -56,7 +57,7 @@ class TestInvalidConfiguration:
         problems = make_config(product_id=product_id).validate()
         assert any("not supported" in p and "Product" in p for p in problems)
 
-    @pytest.mark.parametrize("timeframe", ["2m", "30m", "1d", "1H", ""])
+    @pytest.mark.parametrize("timeframe", ["2m", "30m", "1w", "1H", ""])
     def test_unsupported_timeframes_are_rejected(self, timeframe):
         problems = make_config(timeframe=timeframe).validate()
         assert any("not supported" in p and "Timeframe" in p for p in problems)

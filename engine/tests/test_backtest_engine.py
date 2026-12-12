@@ -226,6 +226,34 @@ class TestHandScenarios:
         assert result.metrics.skipped_entries == 1
 
 
+class TestDailyTimeframe:
+    def test_daily_backtest_runs_on_one_day_candles(self):
+        # Sprint 18 (audit D-2): 1d configs are first-class for backtests.
+        daily = timedelta(days=1)
+        candles = [
+            Candle(
+                product_id="BTC-USD",
+                granularity="ONE_DAY",
+                start_time=START + index * daily,
+                open=Decimal(price),
+                high=Decimal(price) + 1,
+                low=Decimal(price) - 1,
+                close=Decimal(price),
+                volume=Decimal(1),
+            )
+            for index, price in enumerate([100, 110, 90, 100])
+        ]
+        scripted = ScriptedStrategy(
+            {0: "buy", 1: "sell"}, candle_times=[c.start_time for c in candles]
+        )
+        runner = engine()
+        runner.strategy = scripted
+        result = runner.run(
+            candles, EmaRsiConfig(product_id="BTC-USD", timeframe="1d")
+        )
+        assert result.metrics.trade_count == 1
+
+
 class TestLookAhead:
     def test_decisions_before_a_future_candle_never_change(self):
         extra = Candle(

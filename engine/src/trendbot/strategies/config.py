@@ -20,9 +20,10 @@ import json
 from dataclasses import dataclass
 from typing import Protocol
 
-# Initial supported set from architecture.md §2 and §7.
+# Initial supported set from architecture.md §2 and §7 (1d added in
+# Sprint 18 for slow-timeframe paper/backtest evaluation).
 SUPPORTED_PRODUCTS: tuple[str, ...] = ("BTC-USD", "ETH-USD")
-SUPPORTED_TIMEFRAMES: tuple[str, ...] = ("1m", "5m", "15m", "1h", "4h")
+SUPPORTED_TIMEFRAMES: tuple[str, ...] = ("1m", "5m", "15m", "1h", "4h", "1d")
 
 # Validated bounds for indicator periods. Conservative until Sprint 0/6
 # evidence justifies wider values.

@@ -3,8 +3,9 @@
 This is the wiring that makes the engine trade on its own: an asyncio task
 that, every cycle —
 
-1. derives newly completed ONE_HOUR candles from the 5-minute feed, so any
-   saved timeframe has data to evaluate;
+1. derives newly completed candles for every derivable timeframe
+   (15m/1h/4h/1d, Sprint 18) from the 5-minute feed, so any saved
+   timeframe has data to evaluate;
 2. reads the active strategy config and (re)builds a ``PaperTradingEngine``
    whenever the config changes — account state lives in the database and
    ``recover()`` adopts it, so a rebuild is restart-safe;
@@ -12,7 +13,9 @@ that, every cycle —
    runs the full pipeline (risk gate → order intent → simulated fill).
 
 Trading modes (normal/paused/stopped/emergency) gate inside the engine per
-candle; the loop itself always runs so equity tracking continues.
+candle; the loop itself always runs so equity tracking continues. A saved
+config whose timeframe cannot be derived live (1m — finer than the feed)
+fails loudly with a status error instead of idling silently (audit D-2).
 """
 
 from __future__ import annotations
@@ -24,7 +27,8 @@ from datetime import datetime
 from trendbot.application.strategy_engine import StrategyEngine
 from trendbot.database.session import Database
 from trendbot.exchange.fake import FakeExchangeAdapter
-from trendbot.market_data.rollup import HourlyRollupService
+from trendbot.market_data.granularity import granularity_for_timeframe
+from trendbot.market_data.rollup import DERIVABLE_TARGETS, HourlyRollupService
 from trendbot.notifications import NotificationService
 from trendbot.paper.engine import PaperStatus, PaperTradingEngine
 
@@ -54,6 +58,7 @@ class PaperLoopRunner:
         self.status = status or PaperStatus()
         self._engine: PaperTradingEngine | None = None
         self._stop_requested = False
+        self._config_error_hash: str | None = None
 
     async def run(self) -> None:
         self._stop_requested = False
@@ -80,13 +85,37 @@ class PaperLoopRunner:
 
     def cycle(self) -> str | None:
         """One unit of work: rollup + config sync + candle processing."""
+        # Derive every live timeframe from the 5-minute feed (Sprint 18):
+        # 15m/1h/4h/1d all have data whatever the saved config asks for.
         for product_id in self._products:
-            self._rollup.rollup(product_id)
+            for target in DERIVABLE_TARGETS:
+                self._rollup.rollup(product_id, target_granularity=target)
 
         config = self._strategy_engine.current_config()
         if config is None:
             self.status.running = False
             return None
+
+        # Audit D-2: a config saved before the set_config guard (or by
+        # other paths) must never idle silently. Finer than the feed (1m)
+        # cannot be derived; surface a loud, persistent config error.
+        granularity = granularity_for_timeframe(config.timeframe)
+        if granularity not in ("FIVE_MINUTE", *DERIVABLE_TARGETS):
+            message = (
+                f"Paper trading at {config.timeframe} isn't available: the "
+                "live feed records 5-minute candles, so 1-minute candles "
+                "can't be derived live. Choose 5m, 15m, 1h, 4h, or 1d in "
+                "the strategy settings."
+            )
+            self.status.details["config_error"] = message
+            self.status.running = False
+            if self._config_error_hash != config.config_hash():
+                self._config_error_hash = config.config_hash()
+                if self._notifier is not None:
+                    self._notifier.problem("paper_config_error", message)
+            return None
+        self.status.details.pop("config_error", None)
+        self._config_error_hash = None
 
         current_hash = self._engine.config.config_hash() if self._engine else None
         if current_hash != config.config_hash():
