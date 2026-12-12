@@ -85,3 +85,8 @@ Full research notes in [`docs/research/strategy-notes.md`](../research/strategy-
 - The live smoke test with real funds is deferred to the operator (requires CDP credentials and explicit arming)
 - Walk-forward backtest evaluation remains a follow-up
 - Multi-product paper sessions need per-product engine instances
+
+## Errata (added Sprint 17, 2026-12-12)
+
+- **A-4 window size:** the paper `_window` was trimmed to exactly `required_history` (51 candles for the baseline), not "~200 candles". Sprint 17 adds `warmup_history()` (5× slow period = 250) used identically by paper and backtester.
+- **A-2:** the accepted fill-time price-gap risk is now mitigated in paper mode — pending entries are re-checked (controls + affordability at the fill price) when they fill (Sprint 17, audit P-3).

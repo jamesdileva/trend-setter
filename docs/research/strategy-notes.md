@@ -12,6 +12,7 @@ The baseline is a **dual moving average crossover system with a momentum filter*
 2. When the fast line **crosses above** the slow line, that suggests upward momentum → **BUY** signal.
 3. When the fast line **crosses below** the slow line, that suggests downward momentum → **SELL** (exit) signal.
 4. **RSI filter**: before acting on a BUY, check that RSI is below the ceiling (default 70). This prevents buying into an already-extended move.
+5. **Warm-up & recency**: indicators are computed over a trailing warm-up window (5× the slow period, e.g. 250 hourly candles) so the EMAs are converged — not seeded from a minimal window. A bullish cross also stays actionable for a few candles (`entry_window_candles`, default 4) while the fast EMA remains above the slow EMA, so a cross that passed while the app was off can still be recovered shortly after. If the candle window has a missing hour, the strategy refuses to decide (`data_gap`) instead of silently treating missing time as one step.
 
 ## Academic context
 
@@ -31,7 +32,7 @@ Moving-average crossover rules have been studied extensively:
 | **Clear entry/exit rules** | Every trade has a defined entry (crossover) and exit (reverse crossover) |
 | **Low trading frequency** | ~1–4 trades per month on 1h candles — avoids overtrading and excessive fees |
 | **Trend capture** | In a sustained trend, the strategy rides the middle portion of the move |
-| **Asymmetric exit** | The exit (bearish cross) is the mirror of the entry — the strategy doesn't hold losing positions indefinitely |
+| **Defined exit** | The only exit is the mirror bearish cross (plus the optional RSI floor) — there is **no stop-loss**, so a position rides a crash until the lagging cross fires, which can give back a large part of the trade |
 
 ## Weaknesses (the honest part)
 
@@ -83,7 +84,7 @@ These defaults come from common technical analysis conventions (the 20/50 crosso
 | Market condition | Expected behavior |
 |---|---|
 | **Strong uptrend** | Captures the trend, profitable trades |
-| **Strong downtrend** | Exit signals fire early, capital preserved; if the strategy doesn't short, it stays flat |
+| **Strong downtrend** | Stays flat while flat (long-only), but an open position exits only on the lagging bearish cross — losses before that cross can be large. Nothing here "preserves capital"; see the adversarial audit notes in Sprint 17 |
 | **Ranging/choppy** | Whipsaw losses — most trades lose money |
 | **Volatile with gaps** | Slippage exceeds assumptions; fills at worse prices |
 
@@ -92,8 +93,8 @@ These defaults come from common technical analysis conventions (the 20/50 crosso
 The strategy generates signals, but **risk management determines whether it survives**:
 
 - The per-order cap limits how much is risked per trade
-- The daily drawdown limit stops the strategy after excessive losses
-- The cooldown after consecutive failures prevents overtrading a losing approach
+- The daily drawdown limit blocks **new entries** after excessive same-day losses (it never force-exits an open position)
+- A cooldown after consecutive failures (3 consecutive risk-gate rejections or aborted fills) pauses new entries until a gate pass clears it
 - The kill switch halts everything if something goes wrong
 
 These exist because the strategy **will** have losing streaks, and without risk limits, a losing streak can wipe out the account.
