@@ -26,6 +26,10 @@ class StrategyPosition:
 
     side: str  # "long" | "flat"
     size: Decimal
+    # Average entry fill price when the caller knows it (backtester entry
+    # fill; paper average_entry_price). Enables entry-relative protective
+    # exits such as the ATR stop; None means "unknown — don't use it".
+    entry_price: Decimal | None = None
 
 
 FLAT_POSITION = StrategyPosition(side="flat", size=Decimal("0"))

@@ -4,6 +4,7 @@ from decimal import Decimal
 
 import pytest
 
+from trendbot.strategies.indicators.atr import atr
 from trendbot.strategies.indicators.ema import ema
 from trendbot.strategies.indicators.rsi import rsi
 
@@ -81,3 +82,35 @@ class TestRsi:
         values = closes(100, 102, 101, 104, 103, 106)
         assert rsi(values, 3) == rsi(values, 3)
         assert ema(values, 3) == ema(values, 3)
+
+
+class TestAtr:
+    def test_constant_range_series(self):
+        # Every candle high=110 low=90 close=100: TR = max(20, 10, 10) = 20.
+        highs = closes(*([110] * 8))
+        lows = closes(*([90] * 8))
+        values = closes(*([100] * 8))
+        result = atr(highs, lows, values, 3)
+        assert len(result) == 8
+        assert result[:3] == [None] * 3
+        assert all(v == pytest.approx(20.0) for v in result[3:])
+
+    def test_gap_true_range_uses_prev_close(self):
+        # Candle 2 gaps up: high 130 vs prev close 100 → TR = max(10, 30, 20) = 30.
+        highs = closes(110, 130, 130, 130)
+        lows = closes(90, 120, 120, 120)
+        values = closes(100, 125, 125, 125)
+        result = atr(highs, lows, values, 2)
+        # TRs: idx1 max(10,30,20)=30; idx2 max(10,5,5)=10 → seed (30+10)/2=20 at idx2.
+        assert result[2] == pytest.approx(20.0)
+        # idx3 TR=10 → (20*1 + 10)/2 = 15.
+        assert result[3] == pytest.approx(15.0)
+
+    def test_insufficient_history_is_all_none(self):
+        assert atr(closes(1, 2), closes(1, 2), closes(1, 2), 3) == [None, None]
+
+    def test_length_mismatch_and_bad_period_rejected(self):
+        with pytest.raises(ValueError):
+            atr(closes(1, 2), closes(1), closes(1, 2), 2)
+        with pytest.raises(ValueError):
+            atr(closes(1, 2), closes(1, 2), closes(1, 2), 0)

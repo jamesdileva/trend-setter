@@ -307,8 +307,9 @@ class TestAuditSprint17:
 
     def test_cash_503_no_longer_goes_negative(self, db, adapter):
         # Audit B-2 reproduction fixture: cash $503 used to pass the bare
-        # $500 gate then debit ~$507.50 at fill → -$4.525. The target now
-        # shrinks to cash/(1+fee) so the fill is fully covered.
+        # $500 gate then debit ~$507.50 at fill → -$4.525. Sprint 19
+        # percent sizing targets 50% of equity ($251.50 here), fully
+        # covered incl. fee: cash ends at $248.985, never negative.
         account = PaperAccount(db)
         account.ensure_session()
         account.apply_entry(Decimal("497"), Decimal("0"))
@@ -319,19 +320,31 @@ class TestAuditSprint17:
         step_gapless(db, engine, 52, now=START + timedelta(hours=52))
         position = PositionRepository(db).get("BTC-USD")
         assert position is not None and position.size > 0
-        assert Decimal("0") <= account.cash() < Decimal("1")
+        assert account.cash() == pytest.approx(Decimal("248.985"), abs=Decimal("0.01"))
 
     def test_fill_aborted_when_gap_makes_entry_unaffordable(self, db, adapter):
-        # P-3: decision priced at close 200, fill opens at 201 — with cash
-        # $503 the shrunk entry no longer covers notional+fee at fill time:
-        # abort (durable rejected) instead of filling into negative cash.
+        # P-3: decision priced at close 200 (percent-sized base 1.2575 on
+        # $503 cash), then the fill candle gaps up to open 500 — notional
+        # + fee at the fill price exceeds cash: abort (durable rejected)
+        # instead of filling into negative cash.
         account = PaperAccount(db)
         account.ensure_session()
         account.apply_entry(Decimal("497"), Decimal("0"))
         engine = make_engine(db, adapter)
         step(db, engine, 50, now=START + timedelta(hours=50))
         step(db, engine, 51, now=START + timedelta(hours=51))
-        step(db, engine, 52, now=START + timedelta(hours=52))
+        assert engine._pending is not None and engine._pending.value == "buy"
+        spike = Candle(
+            product_id="BTC-USD",
+            granularity="ONE_HOUR",
+            start_time=START + 51 * HOURLY,
+            open=Decimal(500),
+            high=Decimal(501),
+            low=Decimal(499),
+            close=Decimal(500),
+            volume=Decimal(1),
+        )
+        engine._process_candle(spike, START + 52 * HOURLY)
         position = PositionRepository(db).get("BTC-USD")
         assert position is None or (position.size or Decimal(0)) == 0
         assert account.cash() == Decimal("503")
@@ -414,6 +427,35 @@ class TestAuditSprint17:
         step(db, engine, 51, now=START + timedelta(hours=51))
         assert engine._pending is None
         assert "cooldown" in engine.status.details["last_risk_rejection"].lower()
+
+
+class TestSprint19PercentSizing:
+    def test_entry_size_scales_with_equity(self, db, adapter):
+        # $400 cash ⇒ 50% of equity = $200 notional ⇒ 1.0 unit at 200,
+        # where the old fixed $500 target would have needed $505 cash.
+        account = PaperAccount(db)
+        account.ensure_session()
+        account.apply_entry(Decimal("600"), Decimal("0"))
+        assert account.cash() == Decimal("400")
+        engine = make_engine(db, adapter)
+        step_gapless(db, engine, 50, now=START + timedelta(hours=50))
+        step_gapless(db, engine, 51, now=START + timedelta(hours=51))
+        step_gapless(db, engine, 52, now=START + timedelta(hours=52))
+        position = PositionRepository(db).get("BTC-USD")
+        assert position is not None and position.size == Decimal("1.0")
+        assert account.cash() == Decimal("198")  # 400 - 200 - 1% fee (2)
+
+    def test_position_slows_growth_past_per_order_cap(self, db, adapter):
+        # Equity $2000 ⇒ 50% = $1000 desired, bounded by the $500
+        # per-order risk cap: entry is 2.5 units at 200, not rejected.
+        account = PaperAccount(db)
+        account.ensure_session(starting_quote=Decimal("2000"))
+        engine = make_engine(db, adapter)
+        step_gapless(db, engine, 50, now=START + timedelta(hours=50))
+        step_gapless(db, engine, 51, now=START + timedelta(hours=51))
+        step_gapless(db, engine, 52, now=START + timedelta(hours=52))
+        position = PositionRepository(db).get("BTC-USD")
+        assert position is not None and position.size == Decimal("2.5")
 
 
 class TestResetAndExport:

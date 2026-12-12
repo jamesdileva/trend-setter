@@ -54,6 +54,8 @@ class StrategyEngine:
         rsi_entry_ceiling: float = 70.0,
         rsi_exit_floor: float | None = None,
         entry_window_candles: int = 4,
+        atr_period: int = 14,
+        stop_atr_multiple: float | None = None,
     ) -> dict[str, object]:
         """Validate and store a new active config version (plain errors on failure)."""
         # Audit D-2: the active config drives live paper evaluation, whose
@@ -77,6 +79,8 @@ class StrategyEngine:
             rsi_entry_ceiling=rsi_entry_ceiling,
             rsi_exit_floor=rsi_exit_floor,
             entry_window_candles=entry_window_candles,
+            atr_period=atr_period,
+            stop_atr_multiple=stop_atr_multiple,
         )
         config.require_valid()
         strategy = self._strategy()
@@ -208,6 +212,10 @@ class StrategyEngine:
             # Rows stored before Sprint 17 lack the field; default matches
             # EmaRsiConfig's own default so old rows stay readable.
             entry_window_candles=cast(int, config_json.get("entry_window_candles", 4)),
+            atr_period=cast(int, config_json.get("atr_period", 14)),
+            stop_atr_multiple=cast(
+                "float | None", config_json.get("stop_atr_multiple")
+            ),
         )
 
     @staticmethod

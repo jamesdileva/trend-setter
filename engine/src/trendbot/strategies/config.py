@@ -82,9 +82,15 @@ class EmaRsiConfig:
     rsi_exit_floor: float | None = None
     # Entry recency window (audit S-3): a bullish cross stays actionable
     # for this many candles (1 = classic exact-candle-only semantics).
-    # Recovers entries missed while the app was asleep/off, within the
-    # window; the fast EMA must still be above the slow EMA.
+    # Recovers entries missed while the app was off, within the window; the
+    # fast EMA must still be above the slow EMA.
     entry_window_candles: int = 4
+    # Optional ATR protective stop (Sprint 19): while long with a known
+    # entry price, exit when the close falls below
+    # entry_price - stop_atr_multiple * ATR(atr_period). None = disabled
+    # (the default; enable only with walk-forward evidence).
+    atr_period: int = 14
+    stop_atr_multiple: float | None = None
 
     def validate(self) -> list[str]:
         """Return every validation problem as a plain-language message.
@@ -134,6 +140,18 @@ class EmaRsiConfig:
         problems.extend(
             _check_period("entry window", self.entry_window_candles, 1, 20)
         )
+        problems.extend(_check_period("ATR period", self.atr_period, 2, 200))
+
+        if self.stop_atr_multiple is not None:
+            if not _is_number(self.stop_atr_multiple):
+                problems.append(
+                    "The ATR stop multiple must be a number, or left empty to disable it."
+                )
+            elif not 0 < self.stop_atr_multiple <= 20:
+                problems.append(
+                    "The ATR stop multiple must be between 0 and 20, "
+                    "or left empty to disable it."
+                )
 
         if self.rsi_exit_floor is not None:
             if not _is_number(self.rsi_exit_floor):
@@ -171,6 +189,8 @@ class EmaRsiConfig:
                 "rsi_entry_ceiling": self.rsi_entry_ceiling,
                 "rsi_exit_floor": self.rsi_exit_floor,
                 "entry_window_candles": self.entry_window_candles,
+                "atr_period": self.atr_period,
+                "stop_atr_multiple": self.stop_atr_multiple,
                 "product_id": self.product_id,
                 "timeframe": self.timeframe,
             },

@@ -94,3 +94,21 @@ class TestInvalidConfiguration:
         message = str(excinfo.value)
         assert "fast EMA period" in message
         assert "slow EMA period" in message
+
+    def test_atr_stop_validation(self):
+        # Sprint 19: stop disabled by default; bad multiples rejected.
+        assert make_config(stop_atr_multiple=None).validate() == []
+        assert make_config(stop_atr_multiple=2.5).validate() == []
+        for bad in (0, -1, 21, "2"):
+            assert any(
+                "ATR stop" in p
+                for p in make_config(stop_atr_multiple=bad).validate()  # type: ignore[arg-type]
+            )
+        assert make_config(atr_period=1).validate() != []
+        assert make_config(atr_period=201).validate() != []
+
+    def test_atr_fields_change_the_hash(self):
+        assert make_config().config_hash() != make_config(
+            stop_atr_multiple=3.0
+        ).config_hash()
+        assert make_config().config_hash() != make_config(atr_period=20).config_hash()

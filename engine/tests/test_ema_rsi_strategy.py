@@ -337,3 +337,67 @@ class TestAuditSprint17:
         assert config(entry_window_candles=1).config_hash() != config(
             entry_window_candles=4
         ).config_hash()
+
+
+class TestAtrStop:
+    """Sprint 19 ATR protective stop: fires only when enabled, long, with
+    a known entry price, and close below entry - k*ATR."""
+
+    @staticmethod
+    def flat_series(last_close: float, count: int = 60) -> list[Candle]:
+        closes = [Decimal(100)] * count + [Decimal(str(last_close))]
+        return [
+            Candle(
+                product_id="BTC-USD",
+                granularity="ONE_HOUR",
+                start_time=START + i * HOURLY,
+                open=c,
+                high=c + 4,
+                low=c - 4,
+                close=c,
+                volume=Decimal("1"),
+            )
+            for i, c in enumerate(closes)
+        ]
+
+    def test_atr_stop_fires_below_stop_level(self):
+        # ATR(14) ≈ 8-9 on this series; entry 100, k=2 → stop ≈ 82-84.
+        # Close 80 breaks it → protective exit wins over crossover logic.
+        decision = EmaRsiStrategy().evaluate(
+            self.flat_series(80),
+            config(stop_atr_multiple=2.0),
+            position=StrategyPosition(
+                side="long", size=Decimal("1"), entry_price=Decimal(100)
+            ),
+        )
+        assert decision.signal == SignalType.SELL
+        assert decision.reason_code == "atr_stop_exit"
+        assert "atr" in decision.indicator_values
+
+    def test_no_stop_without_entry_price(self):
+        decision = EmaRsiStrategy().evaluate(
+            self.flat_series(80),
+            config(stop_atr_multiple=2.0),
+            position=StrategyPosition(side="long", size=Decimal("1")),
+        )
+        assert decision.reason_code != "atr_stop_exit"
+
+    def test_no_stop_when_disabled(self):
+        decision = EmaRsiStrategy().evaluate(
+            self.flat_series(80),
+            config(stop_atr_multiple=None),
+            position=StrategyPosition(
+                side="long", size=Decimal("1"), entry_price=Decimal(100)
+            ),
+        )
+        assert decision.reason_code != "atr_stop_exit"
+
+    def test_no_stop_while_close_above_level(self):
+        decision = EmaRsiStrategy().evaluate(
+            self.flat_series(95),
+            config(stop_atr_multiple=2.0),
+            position=StrategyPosition(
+                side="long", size=Decimal("1"), entry_price=Decimal(100)
+            ),
+        )
+        assert decision.reason_code != "atr_stop_exit"

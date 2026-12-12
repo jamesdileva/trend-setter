@@ -31,6 +31,8 @@ class StrategyConfigRequest(BaseModel):
     rsi_entry_ceiling: float = Field(default=70.0, gt=0, lt=100)
     rsi_exit_floor: float | None = Field(default=None, gt=0, lt=100)
     entry_window_candles: int = Field(default=4, ge=1, le=20)
+    atr_period: int = Field(default=14, ge=2, le=200)
+    stop_atr_multiple: float | None = Field(default=None, gt=0, le=20)
 
 
 class StrategyEvaluateRequest(BaseModel):
@@ -53,6 +55,8 @@ class BacktestRunRequest(BaseModel):
     rsi_entry_ceiling: float = Field(default=70.0, gt=0, lt=100)
     rsi_exit_floor: float | None = Field(default=None, gt=0, lt=100)
     entry_window_candles: int = Field(default=4, ge=1, le=20)
+    atr_period: int = Field(default=14, ge=2, le=200)
+    stop_atr_multiple: float | None = Field(default=None, gt=0, le=20)
     initial_quote: float = Field(default=1000.0, gt=0)
     position_size_quote: float = Field(default=500.0, gt=0)
     fee_bps: float = Field(default=100.0, ge=0, description="Placeholder per-side fee")

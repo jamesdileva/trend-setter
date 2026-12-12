@@ -475,6 +475,8 @@ def create_app(
                 rsi_entry_ceiling=payload.rsi_entry_ceiling,
                 rsi_exit_floor=payload.rsi_exit_floor,
                 entry_window_candles=payload.entry_window_candles,
+                atr_period=payload.atr_period,
+                stop_atr_multiple=payload.stop_atr_multiple,
             )
         except Exception as exc:  # noqa: BLE001 - plain-language validation errors
             return JSONResponse(
@@ -500,6 +502,8 @@ def create_app(
                 "rsi_entry_ceiling": config.rsi_entry_ceiling,
                 "rsi_exit_floor": config.rsi_exit_floor,
                 "entry_window_candles": config.entry_window_candles,
+                "atr_period": config.atr_period,
+                "stop_atr_multiple": config.stop_atr_multiple,
                 "config_hash": config.config_hash(),
             },
             "recent_signals": strategy_engine.recent_signals(config.product_id, config.timeframe),
@@ -546,6 +550,8 @@ def create_app(
                 rsi_entry_ceiling=payload.rsi_entry_ceiling,
                 rsi_exit_floor=payload.rsi_exit_floor,
                 entry_window_candles=payload.entry_window_candles,
+                atr_period=payload.atr_period,
+                stop_atr_multiple=payload.stop_atr_multiple,
             )
             result = run_backtest_over_store(
                 database,

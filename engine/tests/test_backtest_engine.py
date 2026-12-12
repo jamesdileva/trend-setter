@@ -201,17 +201,23 @@ class TestHandScenarios:
         assert result.metrics.skipped_entries == 0
 
     def test_entry_below_target_after_drawdown_still_trades_shrunk(self):
-        # B-1 regression: after two losing rounds cash (~$386) sits below
-        # the $500 target. The old code permanently stopped trading here
-        # (flattering the loser); the fix enters a shrunk third trade.
+        # B-1 regression + Sprint 19 percent sizing: after losing rounds
+        # cash sits below the original $500 size. The pre-B-1 code
+        # permanently stopped trading here (flattering the loser); entry
+        # notionals now scale with current cash (50% fraction): round 2
+        # enters $321.75 (= 50% of $643.50), round 3 ~$238.90.
         result = run_with(
             {0: "buy", 1: "sell", 2: "buy", 3: "sell", 4: "buy", 5: "sell"},
             [(100, 100), (100, 100), (30, 30), (30, 30), (15, 15), (15, 15), (15, 15)],
             fee_bps=100.0,
         )
         assert result.metrics.trade_count == 3
+        second = result.trades[1]
+        assert second.entry_notional == pytest.approx(
+            Decimal("321.75"), abs=Decimal("0.01")
+        )
         third = result.trades[2]
-        assert Decimal("300") < third.entry_notional < Decimal("500")
+        assert Decimal("200") < third.entry_notional < Decimal("300")
         assert result.metrics.skipped_entries == 0
 
     def test_skipped_entries_counted_when_cash_is_exhausted(self):

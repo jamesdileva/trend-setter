@@ -34,6 +34,7 @@ from trendbot.strategies.decisions import (
     StrategyDecision,
     StrategyPosition,
 )
+from trendbot.strategies.indicators.atr import atr
 from trendbot.strategies.indicators.ema import ema
 from trendbot.strategies.indicators.rsi import rsi
 
@@ -119,8 +120,12 @@ class EmaRsiStrategy(Strategy):
     def required_history(self, config: object) -> int:
         assert isinstance(config, EmaRsiConfig)
         # EMA needs slow+1 closes for a cross at t (values at t-1 and t);
-        # RSI needs rsi_period+2 closes for a value at t-1.
-        return max(config.slow_ema_period + 1, config.rsi_period + 2)
+        # RSI needs rsi_period+2 closes for a value at t-1. The optional
+        # ATR stop needs atr_period+1 closes for an ATR value at t.
+        needed = max(config.slow_ema_period + 1, config.rsi_period + 2)
+        if config.stop_atr_multiple is not None:
+            needed = max(needed, config.atr_period + 1)
+        return needed
 
     def warmup_history(self, config: object) -> int:
         assert isinstance(config, EmaRsiConfig)
@@ -179,15 +184,52 @@ class EmaRsiStrategy(Strategy):
         fast_series = ema(closes, config.fast_ema_period)
         slow_series = ema(closes, config.slow_ema_period)
         rsi_series = rsi(closes, config.rsi_period)
+        atr_series = (
+            atr(
+                [candle.high for candle in candles],
+                [candle.low for candle in candles],
+                closes,
+                config.atr_period,
+            )
+            if config.stop_atr_multiple is not None
+            else []
+        )
         crossover = detect_crossover(fast_series, slow_series)
 
         base = self._base(
             decision_candle,
             config,
-            self._evidence(fast_series, slow_series, rsi_series),
+            self._evidence(fast_series, slow_series, rsi_series, atr_series),
         )
         rsi_now = rsi_series[-1]
         known_position = position if position is not None else FLAT_POSITION
+
+        # Optional ATR protective stop (Sprint 19): evaluated before any
+        # crossover logic so protection wins on the same candle. Requires
+        # a known entry price; without one the stop simply never fires.
+        if (
+            config.stop_atr_multiple is not None
+            and known_position.side == "long"
+            and known_position.entry_price is not None
+            and atr_series
+            and atr_series[-1] is not None
+        ):
+            atr_now = atr_series[-1]
+            assert atr_now is not None
+            stop_level = float(known_position.entry_price) - config.stop_atr_multiple * atr_now
+            if float(decision_candle.close) < float(stop_level):
+                return self._decision(
+                    base,
+                    signal=SignalType.SELL,
+                    reason_code="atr_stop_exit",
+                    explanation=(
+                        f"The close ({decision_candle.close}) fell below the ATR "
+                        f"stop level ({stop_level:.2f} = entry "
+                        f"{known_position.entry_price} - "
+                        f"{config.stop_atr_multiple:g} x ATR {atr_now:.2f}) — "
+                        "exit the position (protective stop)."
+                    ),
+                )
 
         if crossover is None:
             # Optional protective exit: RSI floor while in a position,
@@ -349,12 +391,16 @@ class EmaRsiStrategy(Strategy):
         fast_series: list[float | None],
         slow_series: list[float | None],
         rsi_series: list[float | None],
+        atr_series: list[float | None] | None = None,
     ) -> dict[str, str]:
         def fmt(value: float | None) -> str:
             return "n/a" if value is None else f"{value:.8f}"
 
-        return {
+        evidence = {
             "fast_ema": fmt(fast_series[-1]),
             "slow_ema": fmt(slow_series[-1]),
             "rsi": fmt(rsi_series[-1]),
         }
+        if atr_series:
+            evidence["atr"] = fmt(atr_series[-1])
+        return evidence

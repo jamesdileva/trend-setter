@@ -109,7 +109,8 @@ class PaperTradingEngine:
         config: EmaRsiConfig | None = None,
         assumptions: FeeAssumptions | None = None,
         starting_quote: Decimal = Decimal("1000"),
-        position_size_quote: Decimal = Decimal("500"),
+        position_size_quote: Decimal | None = None,
+        position_fraction: Decimal = Decimal("0.5"),
         poll_seconds: float = 2.0,
         stale_after_seconds: float = 300.0,
         status: PaperStatus | None = None,
@@ -123,13 +124,19 @@ class PaperTradingEngine:
         self.granularity = granularity_for_timeframe(timeframe)
         self.bucket_seconds = granularity_seconds(self.granularity)
         self.config = config or EmaRsiConfig(product_id=product_id, timeframe=timeframe)
+        if not (Decimal(0) < position_fraction <= Decimal(1)):
+            raise ValueError("The position fraction must be between 0 and 1.")
         self.assumptions = assumptions or FeeAssumptions()
         # Audit P-2: paper fills must charge the configured fee model, not
         # the fake adapter's hardcoded default. Sync the fake's commission
         # rate from the same assumptions the backtester uses.
         if isinstance(adapter, FakeExchangeAdapter):
             adapter.fee_rate = self.assumptions.fee_rate
+        # Sprint 19: percent-of-equity sizing. position_size_quote, when
+        # given, is an upper cap (legacy fixed-size callers/tests);
+        # position_fraction is the equity share targeted per entry.
         self.position_size_quote = position_size_quote
+        self.position_fraction = position_fraction
         self.poll_seconds = poll_seconds
         self.stale_after_seconds = stale_after_seconds
         self.status = status or PaperStatus()
@@ -543,13 +550,23 @@ class PaperTradingEngine:
         price = candle.close
         product = self._adapter.get_product(self.product_id)
         cash = self.account.cash()
-        # Audit B-2: shrink the fixed target to what cash affords
-        # including the fee, instead of gating on the bare notional and
-        # debiting notional+fee at fill (which drove cash negative, and
-        # stalled the account permanently below the fixed target).
+        # Sprint 19 percent-of-equity sizing (with Sprint 17's B-2 fix):
+        # target = equity x fraction, bounded by the explicit cap when
+        # given, by the per-order risk cap, and by what cash affords
+        # including the fee — never a bare fixed notional debited
+        # notional+fee at fill.
+        exposure_now = sum(
+            ((p.size or Decimal(0)) * price for p in self.positions.open_positions()),
+            start=Decimal(0),
+        )
         fee_rate = self.assumptions.fee_rate
         affordable = cash / (Decimal(1) + fee_rate) if cash > 0 else Decimal(0)
-        target = min(self.position_size_quote, affordable)
+        equity = cash + exposure_now
+        desired = equity * self.position_fraction if equity > 0 else Decimal(0)
+        if self.position_size_quote is not None:
+            desired = min(desired, self.position_size_quote)
+        desired = min(desired, self.risk.limits.max_order_quote)
+        target = min(desired, affordable)
         if target <= 0:
             self._consecutive_rejections += 1
             self.status.details["last_risk_rejection"] = (
@@ -621,4 +638,8 @@ class PaperTradingEngine:
         position = self.positions.get(self.product_id)
         if position is None or (position.size or Decimal(0)) == 0:
             return FLAT_POSITION
-        return StrategyPosition(side="long", size=position.size)
+        return StrategyPosition(
+            side="long",
+            size=position.size,
+            entry_price=position.average_entry_price,
+        )

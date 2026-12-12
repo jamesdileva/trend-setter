@@ -146,6 +146,13 @@ class BacktestEngine:
         self.assumptions = assumptions
         self.initial_quote = initial_quote
         self.position_size_quote = position_size_quote
+        # Sprint 19: percent-of-equity sizing. The fraction is what the
+        # fixed size represented at inception (500 of 1000 = 50%); entries
+        # then scale with current equity instead of a fixed dollar target,
+        # mirroring the paper engine. First entry is unchanged by design.
+        self._position_fraction = (
+            position_size_quote / initial_quote if initial_quote > 0 else Decimal(0)
+        )
 
     def run(self, candles: list[Candle], config: StrategyConfig) -> BacktestResult:
         if len(candles) < 2:
@@ -174,14 +181,15 @@ class BacktestEngine:
 
         for index, candle in enumerate(candles):
             if pending == SignalType.BUY and base_held == 0:
-                # Audit B-1: shrink to what cash affords including the fee
-                # (notional + fee <= cash). The previous min(target, cash)
-                # form required cash >= cash*(1+fee) whenever cash fell
-                # below the target, permanently locking out all later
-                # entries and flattering losing strategies. Impossible
-                # entries are counted, never silently dropped.
+                # Sprint 19 percent-of-equity sizing (flat here, so equity
+                # == cash): desired = cash x fraction, then shrink to what
+                # cash affords including the fee (notional + fee <= cash).
+                # The pre-Sprint-17 min(target, cash) form locked out all
+                # later entries once cash fell below the target (audit
+                # B-1). Impossible entries are counted, never dropped.
                 affordable = cash / (Decimal(1) + fee_rate) if cash > 0 else Decimal(0)
-                notional = min(self.position_size_quote, affordable)
+                desired = cash * self._position_fraction if cash > 0 else Decimal(0)
+                notional = min(desired, affordable)
                 fee = notional * fee_rate
                 entered = False
                 if notional > 0 and cash >= notional + fee:
@@ -218,7 +226,9 @@ class BacktestEngine:
                 window = candles[max(0, index + 1 - window_size) : index + 1]
                 if len(window) >= required:
                     position = StrategyPosition(
-                        side="long" if base_held > 0 else "flat", size=base_held
+                        side="long" if base_held > 0 else "flat",
+                        size=base_held,
+                        entry_price=entry["price"] if entry is not None else None,
                     )
                     decision = self.strategy.evaluate(
                         window, config, position=position or FLAT_POSITION
