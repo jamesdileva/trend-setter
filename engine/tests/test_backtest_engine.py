@@ -183,7 +183,11 @@ class TestHandScenarios:
         assert result.trades[0].note == END_OF_DATA
         assert result.trades[0].exit_price == Decimal("120")
 
-    def test_all_in_position_size_cannot_exceed_cash(self):
+    def test_all_in_position_size_shrinks_to_what_cash_affords_with_fee(self):
+        # Audit B-1: with a 100% fee, $1000 cash affords $500 notional +
+        # $500 fee. The old min(target, cash) form demanded cash >=
+        # notional + fee with notional == cash — never true — and locked
+        # out every later entry forever. Shrink-to-fit enters instead.
         runner = BacktestEngine(
             strategy=ScriptedStrategy({0: "buy"}),
             assumptions=FeeAssumptions(fee_bps=10000.0),  # 100% fee: cost doubles
@@ -192,8 +196,34 @@ class TestHandScenarios:
         )
         config = EmaRsiConfig(product_id="BTC-USD", timeframe="1h")
         result = runner.run(candles_from([(100, 100), (110, 110), (120, 120)]), config)
-        # Cash (1000) cannot cover 1000 notional + 1000 fee → entry skipped.
-        assert result.metrics.trade_count == 0
+        assert result.metrics.trade_count == 1
+        assert result.trades[0].entry_notional == Decimal("500")
+        assert result.metrics.skipped_entries == 0
+
+    def test_entry_below_target_after_drawdown_still_trades_shrunk(self):
+        # B-1 regression: after two losing rounds cash (~$386) sits below
+        # the $500 target. The old code permanently stopped trading here
+        # (flattering the loser); the fix enters a shrunk third trade.
+        result = run_with(
+            {0: "buy", 1: "sell", 2: "buy", 3: "sell", 4: "buy", 5: "sell"},
+            [(100, 100), (100, 100), (30, 30), (30, 30), (15, 15), (15, 15), (15, 15)],
+            fee_bps=100.0,
+        )
+        assert result.metrics.trade_count == 3
+        third = result.trades[2]
+        assert Decimal("300") < third.entry_notional < Decimal("500")
+        assert result.metrics.skipped_entries == 0
+
+    def test_skipped_entries_counted_when_cash_is_exhausted(self):
+        # 100% fees drain cash to zero after one round trip; the next BUY
+        # cannot enter at any size and must be counted, not dropped.
+        result = run_with(
+            {0: "buy", 1: "sell", 2: "buy"},
+            [(100, 100), (100, 100), (100, 100), (100, 100)],
+            fee_bps=10000.0,
+        )
+        assert result.metrics.trade_count == 1
+        assert result.metrics.skipped_entries == 1
 
 
 class TestLookAhead:

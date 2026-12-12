@@ -53,6 +53,7 @@ class StrategyEngine:
         rsi_period: int = 14,
         rsi_entry_ceiling: float = 70.0,
         rsi_exit_floor: float | None = None,
+        entry_window_candles: int = 4,
     ) -> dict[str, object]:
         """Validate and store a new active config version (plain errors on failure)."""
         config = EmaRsiConfig(
@@ -63,6 +64,7 @@ class StrategyEngine:
             rsi_period=rsi_period,
             rsi_entry_ceiling=rsi_entry_ceiling,
             rsi_exit_floor=rsi_exit_floor,
+            entry_window_candles=entry_window_candles,
         )
         config.require_valid()
         strategy = self._strategy()
@@ -132,19 +134,21 @@ class StrategyEngine:
         if latest is None:
             return self._no_data_decision(strategy, config, product, engine_timeframe)
 
-        required = strategy.required_history(config)
+        warmup = strategy.warmup_history(config)
         # The stored series has holes (feed gaps leave missing hours), so a
         # minimal span can come up short and every evaluation would report
         # insufficient_history (observed 2026-11-20 on the manual path — the
-        # paper loop had the same bug). Take a 3x span, keep the newest.
-        span = required * 3
+        # paper loop had the same bug). Take a 3x span, keep the newest
+        # warmup window (audit S-2); the strategy refuses non-contiguous
+        # windows with an explicit data_gap HOLD (audit D-1).
+        span = warmup * 3
         window_start = latest - timedelta(seconds=span * seconds)
         candles = self._candles.get_range(
             product, granularity, window_start, latest + timedelta(seconds=1)
         )
 
         decision = strategy.evaluate(
-            candles[-required:], config, position=FLAT_POSITION
+            candles[-warmup:], config, position=FLAT_POSITION
         )
         if product_id is not None:
             decision = self._rebrand(decision, product_id, engine_timeframe)
@@ -189,6 +193,9 @@ class StrategyEngine:
             rsi_period=cast(int, config_json["rsi_period"]),
             rsi_entry_ceiling=cast(float, config_json["rsi_entry_ceiling"]),
             rsi_exit_floor=cast("float | None", config_json.get("rsi_exit_floor")),
+            # Rows stored before Sprint 17 lack the field; default matches
+            # EmaRsiConfig's own default so old rows stay readable.
+            entry_window_candles=cast(int, config_json.get("entry_window_candles", 4)),
         )
 
     @staticmethod

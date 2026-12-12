@@ -113,6 +113,36 @@ class TestHourlyRollup:
         service = HourlyRollupService(db)
         assert service.rollup("BTC-USD") == 0
 
+    def test_repairs_hole_left_before_later_stored_hour(self, db):
+        # Audit D-1: hour 0 is incomplete when hour 1 stores; the old
+        # forward-only scan never revisited hour 0. The rescan must repair
+        # it once backfill lands.
+        repo = CandleRepository(db)
+        base = datetime(2026, 11, 16, 12, tzinfo=UTC)
+        hour0 = base
+        # Hour 0 missing its 55-minute candle; hours 1-2 complete.
+        repo.upsert_many(hour_candles(hour0)[:-1], source="exchange")
+        for offset in (1, 2):
+            repo.upsert_many(
+                hour_candles(base + timedelta(hours=offset)), source="exchange"
+            )
+
+        service = HourlyRollupService(db)
+        assert service.rollup("BTC-USD") == 2
+        assert (
+            repo.get_range("BTC-USD", "ONE_HOUR", hour0, hour0 + timedelta(hours=1))
+            == []
+        )
+
+        repo.upsert_many(
+            [five_minute_candle(hour0 + timedelta(minutes=55))], source="exchange"
+        )
+        assert service.rollup("BTC-USD") == 1
+        repaired = repo.get_range(
+            "BTC-USD", "ONE_HOUR", hour0, hour0 + timedelta(hours=1)
+        )
+        assert len(repaired) == 1 and repaired[0].is_complete is True
+
     def test_products_do_not_mix(self, db):
         repo = CandleRepository(db)
         hour = datetime(2026, 11, 16, 14, tzinfo=UTC)

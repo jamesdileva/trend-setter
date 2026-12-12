@@ -38,19 +38,26 @@ from trendbot.paper.account import PaperAccount
 from trendbot.risk.daily import DailyLedger
 from trendbot.risk.manager import RiskContext, RiskManager
 from trendbot.risk.sizing import size_entry
-from trendbot.strategies.config import STRATEGY_NAME, EmaRsiConfig
+from trendbot.strategies.config import STRATEGY_NAME, EmaRsiConfig, StrategyConfigError
 from trendbot.strategies.decisions import (
     FLAT_POSITION,
     SignalType,
     StrategyDecision,
     StrategyPosition,
 )
+from trendbot.strategies.indicators.ema import ema
+from trendbot.strategies.indicators.rsi import rsi
 from trendbot.strategies.registry import get_strategy
 
 PAPER_WARNING = (
     "PAPER TRADING — simulated funds only. No real orders are placed and "
     "no real balances are shown. Fills are simulated with placeholder fees."
 )
+
+# Audit L-1: consecutive risk-gate rejections that engage the entry
+# cooldown. The research notes describe this safeguard; the engine now
+# actually tracks it (see _risk_gate_entry).
+COOLDOWN_REJECTION_THRESHOLD = 3
 
 
 @dataclass
@@ -117,6 +124,11 @@ class PaperTradingEngine:
         self.bucket_seconds = granularity_seconds(self.granularity)
         self.config = config or EmaRsiConfig(product_id=product_id, timeframe=timeframe)
         self.assumptions = assumptions or FeeAssumptions()
+        # Audit P-2: paper fills must charge the configured fee model, not
+        # the fake adapter's hardcoded default. Sync the fake's commission
+        # rate from the same assumptions the backtester uses.
+        if isinstance(adapter, FakeExchangeAdapter):
+            adapter.fee_rate = self.assumptions.fee_rate
         self.position_size_quote = position_size_quote
         self.poll_seconds = poll_seconds
         self.stale_after_seconds = stale_after_seconds
@@ -134,6 +146,7 @@ class PaperTradingEngine:
         self.ledger = DailyLedger(database)
 
         self._last_processed: datetime | None = None
+        self._consecutive_rejections = 0
         self._window: list[Candle] = []
         self._pending: SignalType | None = None
         self._pending_intent_id: str | None = None
@@ -233,30 +246,74 @@ class PaperTradingEngine:
         self.status.pending = self._pending.value if self._pending is not None else None
 
     def _seed_window(self, latest: datetime) -> None:
-        required = self.strategy.required_history(self.config)
+        warmup = self.strategy.warmup_history(self.config)
         # The stored series has holes (every feed gap leaves a missing hour),
-        # so a minimal 50-hour span can return fewer than `required` candles
-        # and the engine would report insufficient history forever (observed
-        # 2026-11-17..20). Take a 3x span and keep the newest `required`.
-        span = required * 3
+        # so a minimal span can return fewer than `warmup` candles and the
+        # engine would report insufficient history forever (observed
+        # 2026-11-17..20). Take a 3x span and keep the newest `warmup`
+        # (audit S-2: indicators need the long trailing window to converge).
+        span = warmup * 3
         window_start = latest - timedelta(seconds=span * self.bucket_seconds)
         candles = self.candles.get_range(
             self.product_id, self.granularity, window_start, latest + timedelta(seconds=1)
         )
-        self._window = candles[-required:]
+        self._window = candles[-warmup:]
+        self._record_missed_signals()
         # The newest candle is processed as a LIVE candle on the next call —
         # seeding must not consume the decision candle silently.
         self._last_processed = latest - timedelta(seconds=self.bucket_seconds)
+
+    def _record_missed_signals(self) -> None:
+        """Count actionable bullish crosses the seed never evaluated (S-3).
+
+        Seeding replays only the newest candle as a decision; crosses on
+        older seeded candles passed while the app was not running. Count
+        them (flat account, RSI-filter-passing crosses before the newest
+        candle) and surface loudly instead of silently losing the trades.
+        """
+        config = self.config
+        if not isinstance(config, EmaRsiConfig) or self._position_size() > 0:
+            return
+        if len(self._window) < self.strategy.required_history(config) + 1:
+            return
+        closes = [candle.close for candle in self._window]
+        fast_series = ema(closes, config.fast_ema_period)
+        slow_series = ema(closes, config.slow_ema_period)
+        rsi_series = rsi(closes, config.rsi_period)
+        missed = 0
+        for index in range(1, len(closes) - 1):  # newest candle is not missed
+            prev_fast, prev_slow = fast_series[index - 1], slow_series[index - 1]
+            cur_fast, cur_slow = fast_series[index], slow_series[index]
+            rsi_now = rsi_series[index]
+            if None in (prev_fast, prev_slow, cur_fast, cur_slow):
+                continue
+            assert prev_fast is not None and prev_slow is not None
+            assert cur_fast is not None and cur_slow is not None
+            if prev_fast <= prev_slow and cur_fast > cur_slow:
+                if rsi_now is None or rsi_now < config.rsi_entry_ceiling:
+                    missed += 1
+        if missed:
+            self.status.details["missed_signals"] = missed
+            if self._notifier is not None:
+                try:
+                    self._notifier.problem(
+                        "missed_signal",
+                        f"{missed} bullish crossover signal(s) for {self.product_id} "
+                        "passed while the paper loop was not running and were not "
+                        "acted on. Check the decision history.",
+                    )
+                except Exception:  # noqa: BLE001 - notifications never break the loop
+                    pass
 
     def _process_candle(self, candle: Candle, moment: datetime) -> str | None:
         action: str | None = None
         self._window = [c for c in self._window if c.start_time < candle.start_time]
         self._window.append(candle)
-        # Keep the window at exactly `required` candles — the same window
-        # semantics the backtester uses, so live decisions match simulations.
-        required = self.strategy.required_history(self.config)
-        if len(self._window) > required:
-            self._window = self._window[-required:]
+        # Keep the trailing warm-up window — the same window semantics the
+        # backtester uses (audit S-2), so live decisions match simulations.
+        warmup = self.strategy.warmup_history(self.config)
+        if len(self._window) > warmup:
+            self._window = self._window[-warmup:]
 
         # 1) execute pending orders at this candle's open (next-open model,
         #    consistent with the backtester's fee/slippage assumptions).
@@ -307,14 +364,14 @@ class PaperTradingEngine:
                 product=self._adapter.get_product(self.product_id),
                 current_position_quote=self._position_size() * candle.close,
                 total_exposure_quote=self._position_size() * candle.close,
-                open_orders_count=0,
+                open_orders_count=self._open_orders_count(),
                 open_positions_count=1,
                 cash_available=self.account.cash(),
                 daily_drawdown_pct=self.ledger.drawdown_pct(
                     self.account.cash() + self._position_size() * candle.close, now=moment
                 ),
                 stale_data=False,
-                cooldown_active=False,
+                cooldown_active=self._cooldown_active(),
                 kill_switch_active=self.controller.kill_switch_active(),
             )
             exit_gate = self.risk.check_exit(exit_context)
@@ -344,6 +401,27 @@ class PaperTradingEngine:
         intent_id = self._pending_intent_id
         assert intent_id is not None
         fill_price = self.assumptions.entry_fill(candle.open)
+        # Re-validate at fill time (audit P-3): the pending entry sat for a
+        # full candle; controls may have changed and the fill price differs
+        # from the decision price. Abort (durable `rejected`) rather than
+        # fill into a pause/kill switch or drive cash negative.
+        notional = self._pending_base * fill_price
+        fee_estimate = notional * self.assumptions.fee_rate
+        abort_reason: str | None = None
+        if self.controller.kill_switch_active():
+            abort_reason = "the kill switch was engaged before the pending entry filled"
+        elif not self.controller.entries_allowed():
+            abort_reason = "entries were paused before the pending entry filled"
+        elif notional + fee_estimate > self.account.cash():
+            abort_reason = (
+                f"cash ({self.account.cash()}) no longer covers the entry plus "
+                f"its fee ({notional + fee_estimate}) at the fill price"
+            )
+        if abort_reason is not None:
+            self.intents.intents().mark(intent_id, "rejected", risk_reason=abort_reason)
+            self.status.details["last_fill_abort"] = abort_reason
+            self._consecutive_rejections += 1
+            return f"entry aborted: {abort_reason}"
         result = self._adapter.create_order(
             self._request(intent_id, candle, fill_price, self._pending_base)
         )
@@ -365,6 +443,7 @@ class PaperTradingEngine:
         self.intents.intents().mark(intent_id, FILLED)
         notional = self._pending_base * fill_price
         self.account.apply_entry(notional, fill.commission, now=candle.start_time)
+        self._consecutive_rejections = 0
         self._notify_fill(
             side="buy", size=self._pending_base, fill_price=fill_price, fee=fill.commission
         )
@@ -374,6 +453,14 @@ class PaperTradingEngine:
         intent_id = self._pending_intent_id
         assert intent_id is not None
         fill_price = self.assumptions.exit_fill(candle.open)
+        # Fill-time re-gate (audit P-3): the kill switch blocks exits too;
+        # entry pauses do not (protective exits continue while paused).
+        if self.controller.kill_switch_active():
+            abort_reason = "the kill switch was engaged before the pending exit filled"
+            self.intents.intents().mark(intent_id, "rejected", risk_reason=abort_reason)
+            self.status.details["last_fill_abort"] = abort_reason
+            self._consecutive_rejections += 1
+            return f"exit aborted: {abort_reason}"
         result = self._adapter.create_order(
             self._request(intent_id, candle, fill_price, self._position_size(), side="sell")
         )
@@ -396,6 +483,7 @@ class PaperTradingEngine:
         self.intents.intents().mark(intent_id, FILLED)
         proceeds = exit_size * fill_price
         self.account.apply_exit(proceeds, fill.commission, now=candle.start_time)
+        self._consecutive_rejections = 0
         self._notify_fill(
             side="sell", size=exit_size, fill_price=fill_price, fee=fill.commission
         )
@@ -436,13 +524,45 @@ class PaperTradingEngine:
 
     # -- decision action ----------------------------------------------
 
+    def _open_orders_count(self) -> int:
+        """Unresolved exchange-bound intents (audit L-1: counted, not assumed)."""
+        return sum(
+            1
+            for intent in self.intents.intents().list_unresolved()
+            if intent.state in {"submitting", "acknowledged", "open", "partially_filled"}
+        )
+
+    def _cooldown_active(self) -> bool:
+        """True after too many consecutive rejections/aborts (audit L-1)."""
+        return self._consecutive_rejections >= COOLDOWN_REJECTION_THRESHOLD
+
     def _risk_gate_entry(
         self, candle: Candle, decision: object, moment: datetime
     ) -> bool:
         """Run the mandatory risk gate; persist the durable intent."""
         price = candle.close
         product = self._adapter.get_product(self.product_id)
-        sized = size_entry(self.position_size_quote, price, product)
+        cash = self.account.cash()
+        # Audit B-2: shrink the fixed target to what cash affords
+        # including the fee, instead of gating on the bare notional and
+        # debiting notional+fee at fill (which drove cash negative, and
+        # stalled the account permanently below the fixed target).
+        fee_rate = self.assumptions.fee_rate
+        affordable = cash / (Decimal(1) + fee_rate) if cash > 0 else Decimal(0)
+        target = min(self.position_size_quote, affordable)
+        if target <= 0:
+            self._consecutive_rejections += 1
+            self.status.details["last_risk_rejection"] = (
+                f"Available cash ({cash}) cannot cover any entry plus its fee."
+            )
+            return False
+        try:
+            sized = size_entry(target, price, product)
+        except StrategyConfigError as exc:
+            self._consecutive_rejections += 1
+            self.status.details["last_risk_rejection"] = str(exc)
+            return False
+        estimated_fee = sized.quote_notional * fee_rate
         intent, _ = self.intents.get_or_create_entry(
             product_id=self.product_id,
             side="buy",
@@ -461,18 +581,19 @@ class PaperTradingEngine:
         stale = self._is_stale(candle, moment)
         context = RiskContext(
             product_id=self.product_id,
-            quote_notional=self.position_size_quote,
+            quote_notional=sized.quote_notional,
+            estimated_fee=estimated_fee,
             base_size=sized.base_size,
             price=price,
             product=self._adapter.get_product(self.product_id),
             current_position_quote=position_quote,
             total_exposure_quote=exposure,
-            open_orders_count=0,
+            open_orders_count=self._open_orders_count(),
             open_positions_count=len(self.positions.open_positions()),
-            cash_available=self.account.cash(),
-            daily_drawdown_pct=self.ledger.drawdown_pct(self.account.cash() + exposure, now=moment),
+            cash_available=cash,
+            daily_drawdown_pct=self.ledger.drawdown_pct(cash + exposure, now=moment),
             stale_data=stale,
-            cooldown_active=False,
+            cooldown_active=self._cooldown_active(),
             kill_switch_active=self.controller.kill_switch_active(),
         )
         gate = self.risk.check_entry(context)
@@ -480,8 +601,10 @@ class PaperTradingEngine:
         self.intents.intents().mark(intent.client_order_id, next_state)
         if not gate.allowed:
             self._pending_intent_id = None
+            self._consecutive_rejections += 1
             self.status.details["last_risk_rejection"] = gate.message
             return False
+        self._consecutive_rejections = 0
         self._pending_base = sized.base_size
         return True
 

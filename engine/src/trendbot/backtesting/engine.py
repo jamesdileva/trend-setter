@@ -72,6 +72,10 @@ class BacktestMetrics:
     benchmark_return_pct: Decimal
     start: datetime
     end: datetime
+    # BUY signals that could not enter (no affordable cash / rounds to
+    # zero size). Audit B-1: surfaced so a silently idled backtest is
+    # visible instead of flattering a losing strategy.
+    skipped_entries: int = 0
 
 
 @dataclass(frozen=True)
@@ -108,6 +112,7 @@ class BacktestResult:
             "exposure_pct": str(metrics.exposure_pct),
             "total_fees_quote": str(metrics.total_fees_quote),
             "benchmark_return_pct": str(metrics.benchmark_return_pct),
+            "skipped_entries": metrics.skipped_entries,
             "trades": [
                 {
                     "entry_time": trade.entry_time.isoformat(),
@@ -157,28 +162,43 @@ class BacktestEngine:
         trades: list[TradeRecord] = []
         equity_curve: list[tuple[datetime, Decimal]] = []
         candles_in_market = 0
-        # Strategies declare the history they need; the live paper loop
-        # decides on exactly this window (engine seeds required_history).
-        # The backtest must use the same window semantics — a growing
-        # full-prefix window both diverges from live behavior (recursive
-        # indicators warm up differently) and makes every step O(n²).
+        skipped_entries = 0
+        # Strategies declare a trailing warm-up window (audit S-2: 5x the
+        # slowest period for the EMA baseline, so recursive indicators
+        # are converged); the live paper loop decides on exactly this
+        # window. Until the window fills it grows from the series start,
+        # and signals start at required_history. Both paths share these
+        # semantics, so live and backtest still agree.
         required = self.strategy.required_history(config)
+        window_size = self.strategy.warmup_history(config)
 
         for index, candle in enumerate(candles):
             if pending == SignalType.BUY and base_held == 0:
-                notional = min(self.position_size_quote, cash)
+                # Audit B-1: shrink to what cash affords including the fee
+                # (notional + fee <= cash). The previous min(target, cash)
+                # form required cash >= cash*(1+fee) whenever cash fell
+                # below the target, permanently locking out all later
+                # entries and flattering losing strategies. Impossible
+                # entries are counted, never silently dropped.
+                affordable = cash / (Decimal(1) + fee_rate) if cash > 0 else Decimal(0)
+                notional = min(self.position_size_quote, affordable)
                 fee = notional * fee_rate
-                # An entry must be fully affordable: notional + fee in cash.
+                entered = False
                 if notional > 0 and cash >= notional + fee:
                     fill = self.assumptions.entry_fill(candle.open)
-                    base_held = self.assumptions.round_base_down(notional / fill)
-                    cash -= notional + fee
-                    entry = {
-                        "time": candle.start_time,
-                        "price": fill,
-                        "notional": notional,
-                        "fee": fee,
-                    }
+                    sized_base = self.assumptions.round_base_down(notional / fill)
+                    if sized_base > 0:
+                        base_held = sized_base
+                        cash -= notional + fee
+                        entry = {
+                            "time": candle.start_time,
+                            "price": fill,
+                            "notional": notional,
+                            "fee": fee,
+                        }
+                        entered = True
+                if not entered:
+                    skipped_entries += 1
             elif pending == SignalType.SELL and base_held > 0:
                 # A held position always has an entry record (invariant above).
                 assert entry is not None
@@ -195,7 +215,7 @@ class BacktestEngine:
             equity_curve.append((candle.start_time, cash + base_held * candle.close))
 
             if index + 1 < len(candles):
-                window = candles[max(0, index + 1 - required) : index + 1]
+                window = candles[max(0, index + 1 - window_size) : index + 1]
                 if len(window) >= required:
                     position = StrategyPosition(
                         side="long" if base_held > 0 else "flat", size=base_held
@@ -222,7 +242,9 @@ class BacktestEngine:
             candles_to=candles[-1].start_time,
             initial_quote=self.initial_quote,
             final_equity=equity_curve[-1][1],
-            metrics=self._metrics(candles, trades, equity_curve, candles_in_market),
+            metrics=self._metrics(
+                candles, trades, equity_curve, candles_in_market, skipped_entries
+            ),
             trades=trades,
             equity_curve=equity_curve,
         )
@@ -265,6 +287,7 @@ class BacktestEngine:
         trades: list[TradeRecord],
         equity_curve: list[tuple[datetime, Decimal]],
         candles_in_market: int,
+        skipped_entries: int = 0,
     ) -> BacktestMetrics:
         final_equity = equity_curve[-1][1]
         fees_total = sum(
@@ -324,4 +347,5 @@ class BacktestEngine:
             benchmark_return_pct=benchmark,
             start=candles[0].start_time,
             end=candles[-1].start_time,
+            skipped_entries=skipped_entries,
         )

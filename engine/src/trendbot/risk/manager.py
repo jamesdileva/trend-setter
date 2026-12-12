@@ -34,6 +34,10 @@ class RiskContext:
     stale_data: bool
     cooldown_active: bool
     kill_switch_active: bool
+    # Estimated entry fee in quote currency (audit B-2): the fill debits
+    # notional + fee, so affordability must cover both. Defaults to 0 for
+    # callers that size fee-free contexts (historical test fixtures).
+    estimated_fee: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -148,12 +152,13 @@ class RiskManager:
                 f"There are already {context.open_positions_count} open positions "
                 f"(limit {limits.max_open_positions}).",
             )
-        if context.quote_notional > context.cash_available:
+        required_cash = context.quote_notional + context.estimated_fee
+        if required_cash > context.cash_available:
             return RiskDecision(
                 False,
                 "insufficient_cash",
                 f"Available cash ({context.cash_available}) cannot cover the order "
-                f"({context.quote_notional}).",
+                f"plus its estimated fee ({required_cash}).",
             )
         return ALLOWED
 

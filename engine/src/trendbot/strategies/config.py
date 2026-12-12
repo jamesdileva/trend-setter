@@ -79,6 +79,11 @@ class EmaRsiConfig:
     rsi_period: int = 14
     rsi_entry_ceiling: float = 70.0
     rsi_exit_floor: float | None = None
+    # Entry recency window (audit S-3): a bullish cross stays actionable
+    # for this many candles (1 = classic exact-candle-only semantics).
+    # Recovers entries missed while the app was asleep/off, within the
+    # window; the fast EMA must still be above the slow EMA.
+    entry_window_candles: int = 4
 
     def validate(self) -> list[str]:
         """Return every validation problem as a plain-language message.
@@ -125,6 +130,10 @@ class EmaRsiConfig:
         elif not 0 < self.rsi_entry_ceiling < 100:
             problems.append("The RSI entry ceiling must be between 0 and 100 (exclusive).")
 
+        problems.extend(
+            _check_period("entry window", self.entry_window_candles, 1, 20)
+        )
+
         if self.rsi_exit_floor is not None:
             if not _is_number(self.rsi_exit_floor):
                 problems.append(
@@ -160,6 +169,7 @@ class EmaRsiConfig:
                 "rsi_period": self.rsi_period,
                 "rsi_entry_ceiling": self.rsi_entry_ceiling,
                 "rsi_exit_floor": self.rsi_exit_floor,
+                "entry_window_candles": self.entry_window_candles,
                 "product_id": self.product_id,
                 "timeframe": self.timeframe,
             },

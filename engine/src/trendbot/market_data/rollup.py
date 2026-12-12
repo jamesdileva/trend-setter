@@ -8,7 +8,10 @@ complete 5-minute candles via the shared, validated aggregation helper.
 Only fully complete hours are stored: ``upsert_many`` conflicts on the candle
 key and does nothing, so an incomplete hour stored today would block its
 complete replacement tomorrow. Late-arriving 5-minute candles (backfill) are
-picked up automatically on a later cycle.
+picked up by rescanning the last ``RESCAN_HOURS`` buckets every cycle
+(audit D-1): previously the scan only moved forward from the latest stored
+hour, so an hour skipped while incomplete stayed a permanent hole once a
+later hour was stored.
 """
 
 from __future__ import annotations
@@ -24,6 +27,9 @@ SOURCE_GRANULARITY = "FIVE_MINUTE"
 TARGET_GRANULARITY = "ONE_HOUR"
 MAX_CATCHUP_HOURS = 48
 SUBCANDLES_PER_HOUR = 12
+# Audit D-1: how far back each cycle looks for hours skipped while their
+# 5-minute sub-candles were missing (bounded so the scan stays cheap).
+RESCAN_HOURS = 72
 
 
 class HourlyRollupService:
@@ -35,9 +41,11 @@ class HourlyRollupService:
     def rollup(self, product_id: str, *, now: datetime | None = None) -> int:
         """Store every newly complete hour. Returns the number stored.
 
-        Hours are considered in ascending order starting after the latest
-        stored 1h candle, bounded by ``MAX_CATCHUP_HOURS`` per call so a
-        long outage catches up over a few cycles instead of one burst.
+        Hours are considered in ascending order, rescanning the last
+        ``RESCAN_HOURS`` buckets for holes (audit D-1) plus all forward
+        buckets after the latest stored hour, bounded by
+        ``MAX_CATCHUP_HOURS`` stores per call so a long outage catches up
+        over a few cycles instead of one burst.
         """
         moment = now or datetime.now(UTC)
         source_seconds = granularity_seconds(SOURCE_GRANULARITY)
@@ -53,14 +61,15 @@ class HourlyRollupService:
         # A hour bucket is derivable when every one of its 5-minute candles
         # is complete — the newest possible bucket ends at the floor of the
         # newest complete source candle.
-        first_candidate: datetime
+        oldest_source = self._candles.oldest_start(product_id, SOURCE_GRANULARITY)
+        if oldest_source is None:
+            return 0
+        oldest_bucket = bucket_floor(oldest_source, hour_seconds)
         if latest_stored is None:
-            oldest_source = self._candles.oldest_start(product_id, SOURCE_GRANULARITY)
-            if oldest_source is None:
-                return 0
-            first_candidate = bucket_floor(oldest_source, hour_seconds)
+            first_candidate = oldest_bucket
         else:
-            first_candidate = latest_stored + timedelta(seconds=hour_seconds)
+            rescan_start = latest_stored - timedelta(seconds=RESCAN_HOURS * hour_seconds)
+            first_candidate = max(oldest_bucket, rescan_start)
         # The newest derivable hour is the bucket containing the newest
         # complete 5-minute candle — but only when that bucket already has
         # its twelfth (55-minute) sub-candle; otherwise the previous hour
@@ -73,10 +82,27 @@ class HourlyRollupService:
             newest_bucket if hour_fully_covered else newest_bucket - timedelta(seconds=hour_seconds)
         )
 
+        # Buckets already stored in the scan window are skipped; missing
+        # ones (holes from interrupted feeds) are retried now that their
+        # 5-minute sub-candles may have been backfilled.
+        already_stored = {
+            candle.start_time
+            for candle in self._candles.get_range(
+                product_id,
+                TARGET_GRANULARITY,
+                first_candidate,
+                last_candidate + timedelta(seconds=hour_seconds),
+            )
+            if candle.is_complete
+        }
+
         stored = 0
         bucket = first_candidate
         while bucket <= last_candidate and stored < MAX_CATCHUP_HOURS:
             window_end = bucket + timedelta(seconds=hour_seconds)
+            if bucket in already_stored:
+                bucket = window_end
+                continue
             sub_candles = self._candles.get_range(
                 product_id, SOURCE_GRANULARITY, bucket, window_end
             )

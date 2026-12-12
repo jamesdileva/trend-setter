@@ -108,13 +108,16 @@ class TestScenarios:
         assert decision.reason_code == "no_crossover"
 
     def test_sustained_uptrend_does_not_re_buy_every_candle(self):
-        # Long flat run, one jump (cross happens), then continued rises:
-        # after the first cross candle there is no new transition → HOLD.
+        # Long flat run, one jump (cross happens), then continued rises.
+        # With the classic exact-candle-only policy (window=1) there is no
+        # new transition after the cross candle → HOLD. (The fixture
+        # previously duplicated a timestamp; the contiguous-window data_gap
+        # guard now rightly rejects that shape.)
         closes = flat_then(55.0, 200.0) + [
             Candle(
                 product_id="BTC-USD",
                 granularity="ONE_HOUR",
-                start_time=START + (50 + index) * HOURLY,
+                start_time=START + (51 + index) * HOURLY,
                 open=Decimal(200 + index + 1),
                 high=Decimal(201 + index + 1),
                 low=Decimal(199 + index + 1),
@@ -123,7 +126,7 @@ class TestScenarios:
             )
             for index in range(3)
         ]
-        decision = EmaRsiStrategy().evaluate(closes, config())
+        decision = EmaRsiStrategy().evaluate(closes, config(entry_window_candles=1))
         assert decision.signal == SignalType.HOLD
         assert decision.reason_code in ("no_crossover", "bullish_crossover_rsi_blocked")
 
@@ -226,3 +229,111 @@ class TestRegistry:
             get_strategy("moon_launcher")
         assert "not registered" in str(excinfo.value)
         assert "ema_rsi_baseline" in str(excinfo.value)
+
+
+class TestAuditSprint17:
+    """Sprint 17 correctness pins: warm-up window (S-2), recent-cross
+    entry recovery (S-3), contiguous-window refusal (D-1)."""
+
+    def test_warmup_history_is_five_times_the_slow_period(self):
+        strategy = EmaRsiStrategy()
+        assert strategy.required_history(config()) == 51
+        assert strategy.warmup_history(config()) == 250  # 5 * slow(50)
+
+    def test_slow_ema_matches_reference_full_history_ema(self):
+        # The strategy must compute indicators over the WHOLE provided
+        # window (callers pass the 250-candle warm-up), not a minimal
+        # 51-candle slice where EMA(50) degenerates to the SMA seed.
+        import math
+
+        closes = [
+            Decimal(str(round(100 + 15 * math.sin(i / 6) + i * 0.02, 4)))
+            for i in range(300)
+        ]
+        candles = [
+            Candle(
+                product_id="BTC-USD",
+                granularity="ONE_HOUR",
+                start_time=START + i * HOURLY,
+                open=c,
+                high=c + 1,
+                low=c - 1,
+                close=c,
+                volume=Decimal("1"),
+            )
+            for i, c in enumerate(closes)
+        ]
+        # Independent reference: textbook recursive EMA over the full series.
+        k = 2.0 / 51
+        reference = sum(float(c) for c in closes[:50]) / 50
+        for c in closes[50:]:
+            reference = (float(c) - reference) * k + reference
+        decision = EmaRsiStrategy().evaluate(candles, config())
+        assert abs(float(decision.indicator_values["slow_ema"]) - reference) < 1e-6
+
+    def test_recent_cross_window_recovers_a_missed_entry(self):
+        import math
+
+        from trendbot.strategies.indicators.ema import ema
+        from trendbot.strategies.indicators.rsi import rsi
+
+        closes = [
+            Decimal(str(round(100 + 15 * math.sin(i / 6) + i * 0.02, 4)))
+            for i in range(300)
+        ]
+        candles = [
+            Candle(
+                product_id="BTC-USD",
+                granularity="ONE_HOUR",
+                start_time=START + i * HOURLY,
+                open=c,
+                high=c + 1,
+                low=c - 1,
+                close=c,
+                volume=Decimal("1"),
+            )
+            for i, c in enumerate(closes)
+        ]
+        fast = ema(closes, 20)
+        slow = ema(closes, 50)
+        rsi_series = rsi(closes, 14)
+        cross_index = next(
+            i
+            for i in range(51, 290)
+            if fast[i - 1] is not None
+            and slow[i - 1] is not None
+            and fast[i - 1] <= slow[i - 1]
+            and fast[i] > slow[i]
+            and fast[i + 2] > slow[i + 2]
+            and rsi_series[i + 2] is not None
+            and rsi_series[i + 2] < 97.0
+        )
+        # Evaluate two candles after the cross (the cross candle itself was
+        # never evaluated — app off): default window=4 recovers the entry.
+        decision = EmaRsiStrategy().evaluate(
+            candles[: cross_index + 3], config()  # ceiling 97, window 4
+        )
+        assert decision.signal == SignalType.BUY
+        assert decision.reason_code == "bullish_crossover_recent_rsi_ok"
+        # Classic exact-bar policy on the same window stays flat.
+        classic = EmaRsiStrategy().evaluate(
+            candles[: cross_index + 3], config(entry_window_candles=1)
+        )
+        assert classic.signal == SignalType.HOLD
+        assert classic.reason_code == "no_crossover"
+
+    def test_data_gap_holds_instead_of_deciding(self):
+        candles = flat_then(55.0, 200.0, count=60)
+        holed = candles[:25] + candles[26:]  # one missing hour inside the window
+        decision = EmaRsiStrategy().evaluate(holed, config())
+        assert decision.signal == SignalType.HOLD
+        assert decision.reason_code == "data_gap"
+
+    def test_entry_window_validation_and_hash(self):
+        with pytest.raises(StrategyConfigError):
+            config(entry_window_candles=0).require_valid()
+        with pytest.raises(StrategyConfigError):
+            config(entry_window_candles=21).require_valid()
+        assert config(entry_window_candles=1).config_hash() != config(
+            entry_window_candles=4
+        ).config_hash()

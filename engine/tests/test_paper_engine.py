@@ -134,10 +134,10 @@ class TestExit:
 
     @staticmethod
     def crafted_bearish_window() -> list[Candle]:
-        """50 candles at 65, then 50 — exact bearish cross on candle 51.
+        """50 candles at 65, then 50 — exact bearish cross on the 51st candle.
 
         The window must hold required_history (51) candles: 50 flat candles
-        keep both EMAs exactly at 65, so the drop to 50 is a guaranteed
+        like both EMAs exactly at 65, so the drop to 50 is a guaranteed
         bearish transition on that candle.
         """
         candles = []
@@ -159,7 +159,7 @@ class TestExit:
             Candle(
                 product_id="BTC-USD",
                 granularity="ONE_HOUR",
-                start_time=START + 51 * HOURLY,
+                start_time=START + 50 * HOURLY,
                 open=Decimal(50),
                 high=Decimal(51),
                 low=Decimal(49),
@@ -269,6 +269,151 @@ class TestPauseBehavior:
         )
         engine._process_candle(exit_candle, START + 51 * HOURLY)
         assert engine._position_size() == Decimal("0")
+
+
+def candles_gapless_upto(count: int) -> list[Candle]:
+    """Like candles_upto, but the post-jump closes stay at 200, so the fill
+    candle opens exactly at the decision price (no gap)."""
+    closes = [Decimal(60)] * 49 + [Decimal(55)] + [Decimal(200)] * (count - 50)
+    return [
+        Candle(
+            product_id="BTC-USD",
+            granularity="ONE_HOUR",
+            start_time=START + index * HOURLY,
+            open=close,
+            high=close + 1,
+            low=close - 1,
+            close=close,
+            volume=Decimal(1),
+        )
+        for index, close in enumerate(closes[:count])
+    ]
+
+
+def step_gapless(
+    db: Database, engine: PaperTradingEngine, count: int, *, now: datetime
+) -> str | None:
+    all_candles = candles_gapless_upto(count)
+    stored = CandleRepository(db).get_range("BTC-USD", "ONE_HOUR", START, START + count * HOURLY)
+    fresh = all_candles[len(stored):]
+    if fresh:
+        CandleRepository(db).upsert_many(fresh)
+    return engine.process_once(now=now)
+
+
+class TestAuditSprint17:
+    """Sprint 17 pins: B-2 shrink-to-fit (never negative / never stalled),
+    P-2 fee sync, P-3 fill-time re-gates, S-3 missed signals, L-1 cooldown."""
+
+    def test_cash_503_no_longer_goes_negative(self, db, adapter):
+        # Audit B-2 reproduction fixture: cash $503 used to pass the bare
+        # $500 gate then debit ~$507.50 at fill → -$4.525. The target now
+        # shrinks to cash/(1+fee) so the fill is fully covered.
+        account = PaperAccount(db)
+        account.ensure_session()
+        account.apply_entry(Decimal("497"), Decimal("0"))
+        assert account.cash() == Decimal("503")
+        engine = make_engine(db, adapter)
+        step_gapless(db, engine, 50, now=START + timedelta(hours=50))
+        step_gapless(db, engine, 51, now=START + timedelta(hours=51))
+        step_gapless(db, engine, 52, now=START + timedelta(hours=52))
+        position = PositionRepository(db).get("BTC-USD")
+        assert position is not None and position.size > 0
+        assert Decimal("0") <= account.cash() < Decimal("1")
+
+    def test_fill_aborted_when_gap_makes_entry_unaffordable(self, db, adapter):
+        # P-3: decision priced at close 200, fill opens at 201 — with cash
+        # $503 the shrunk entry no longer covers notional+fee at fill time:
+        # abort (durable rejected) instead of filling into negative cash.
+        account = PaperAccount(db)
+        account.ensure_session()
+        account.apply_entry(Decimal("497"), Decimal("0"))
+        engine = make_engine(db, adapter)
+        step(db, engine, 50, now=START + timedelta(hours=50))
+        step(db, engine, 51, now=START + timedelta(hours=51))
+        step(db, engine, 52, now=START + timedelta(hours=52))
+        position = PositionRepository(db).get("BTC-USD")
+        assert position is None or (position.size or Decimal(0)) == 0
+        assert account.cash() == Decimal("503")
+        assert "no longer covers" in engine.status.details["last_fill_abort"]
+
+    def test_pending_entry_aborted_when_entries_paused_before_fill(self, db, adapter):
+        from trendbot.application.trading_controls import TradingController, TradingMode
+
+        engine = make_engine(db, adapter)
+        step(db, engine, 50, now=START + timedelta(hours=50))
+        step(db, engine, 51, now=START + timedelta(hours=51))  # BUY pending
+        TradingController(db).set_mode(TradingMode.ENTRIES_PAUSED, reason="test")
+        step(db, engine, 52, now=START + timedelta(hours=52))
+        position = PositionRepository(db).get("BTC-USD")
+        assert position is None or (position.size or Decimal(0)) == 0
+        assert PaperAccount(db).cash() == Decimal("1000")
+        assert "paused" in engine.status.details["last_fill_abort"]
+
+    def test_pending_exit_aborted_when_kill_switch_engages(self, db, adapter):
+        from trendbot.application.trading_controls import TradingController, TradingMode
+
+        TestExit.seed_long_position(db, adapter)
+        engine = make_engine(db, adapter)
+        engine._window = TestExit.crafted_bearish_window()[:50]
+        engine._last_processed = START + 49 * HOURLY
+        engine._process_candle(
+            TestExit.crafted_bearish_window()[50], START + 50 * HOURLY
+        )
+        assert engine._pending is not None and engine._pending.value == "sell"
+        TradingController(db).set_mode(TradingMode.EMERGENCY_STOPPED, reason="test")
+        exit_candle = Candle(
+            product_id="BTC-USD",
+            granularity="ONE_HOUR",
+            start_time=START + 51 * HOURLY,
+            open=Decimal(48),
+            high=Decimal(49),
+            low=Decimal(47),
+            close=Decimal(48),
+            volume=Decimal(1),
+        )
+        engine._process_candle(exit_candle, START + 51 * HOURLY)
+        # Kill switch blocks the pending exit fill; position is untouched.
+        assert engine._position_size() == Decimal("2.5")
+        assert "kill switch" in engine.status.details["last_fill_abort"]
+
+    def test_paper_fees_follow_configured_assumptions(self, db, tmp_path):
+        # P-2: fee_bps=50 must halve paper commissions (previously the fake
+        # adapter hardcoded 1% regardless of FeeAssumptions).
+        database = db
+        adapter = FakeExchangeAdapter()
+        engine = PaperTradingEngine(
+            database,
+            adapter,
+            config=EmaRsiConfig(product_id="BTC-USD", timeframe="1h", rsi_entry_ceiling=97.0),
+            assumptions=FeeAssumptions(fee_bps=50.0, slippage_bps=0.0),
+            starting_quote=Decimal("1000"),
+            position_size_quote=Decimal("500"),
+            poll_seconds=0.0,
+        )
+        assert adapter.fee_rate == Decimal("0.005")
+        step(db, engine, 50, now=START + timedelta(hours=50))
+        step(db, engine, 51, now=START + timedelta(hours=51))
+        step(db, engine, 52, now=START + timedelta(hours=52))
+        # 1000 - 502.5 notional - 0.5% fee (2.5125)
+        assert PaperAccount(db).cash() == Decimal("494.9875")
+
+    def test_missed_crosses_in_seed_window_are_counted(self, db, adapter):
+        # S-3: seeding replays only the newest candle; the cross inside the
+        # seed window passed unevaluated and must be surfaced, not lost.
+        CandleRepository(db).upsert_many(candles_upto(53))
+        engine = make_engine(db, adapter)
+        assert engine.process_once(now=START + timedelta(hours=60)) == "seeded"
+        assert engine.status.details.get("missed_signals", 0) >= 1
+
+    def test_cooldown_after_consecutive_rejections(self, db, adapter):
+        engine = make_engine(db, adapter)
+        step(db, engine, 50, now=START + timedelta(hours=50))
+        engine._consecutive_rejections = 3
+        assert engine._cooldown_active() is True
+        step(db, engine, 51, now=START + timedelta(hours=51))
+        assert engine._pending is None
+        assert "cooldown" in engine.status.details["last_risk_rejection"].lower()
 
 
 class TestResetAndExport:

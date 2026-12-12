@@ -253,12 +253,17 @@ class TestSeedingWithHoles:
         runner2 = make_runner(db, clock=clock)
         runner2.cycle()  # rebuild + seed
         assert runner2._engine is not None
-        assert len(runner2._engine._window) == 51
+        # Sprint 17 (audit S-2): the seed keeps the warm-up window (250),
+        # so all 189 stored candles (incl. the hole) are retained.
+        assert len(runner2._engine._window) == 189
         clock["now"] = START + 200 * HOURLY
         runner2.cycle()  # processes the newest candle with the full window
         # The decision is real — no more perpetual insufficient_history.
+        # The window still contains the hole, so the explicit D-1 refusal
+        # (data_gap) replaces the old silent decide-on-gappy-data behavior.
         assert runner2.status.last_decision is not None
         assert runner2.status.last_decision_reason != "insufficient_history"
+        assert runner2.status.last_decision_reason == "data_gap"
         assert runner2.status.last_processed_candle is not None
 
 

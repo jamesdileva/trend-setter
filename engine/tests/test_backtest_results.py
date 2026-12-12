@@ -17,6 +17,7 @@ from trendbot.backtesting.results import (
 from trendbot.database import Database, upgrade_to_head
 from trendbot.database.repositories import BacktestRepository, StrategyConfigRepository
 from trendbot.market_data.candles import Candle
+from trendbot.strategies.base import Strategy
 from trendbot.strategies.config import EmaRsiConfig
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
@@ -87,9 +88,7 @@ class TestExport:
         assert len(rows) == 1 + result.metrics.trade_count
 
 
-class _Scripted:
-    from trendbot.strategies.base import Strategy  # local import for typing only
-
+class _Scripted(Strategy):
     name = "scripted"
     version = "0.0.1"
 

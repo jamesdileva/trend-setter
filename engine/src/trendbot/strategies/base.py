@@ -9,9 +9,11 @@ submit orders, or import ``trendbot.exchange`` / ``trendbot.execution``
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from datetime import datetime, timedelta
 from typing import ClassVar
 
 from trendbot.market_data.candles import Candle
+from trendbot.market_data.granularity import granularity_seconds
 from trendbot.strategies.decisions import FLAT_POSITION, StrategyDecision, StrategyPosition
 
 
@@ -29,6 +31,17 @@ class Strategy(ABC):
     def required_history(self, config: object) -> int:
         """Minimum number of completed candles before signals are enabled."""
 
+    def warmup_history(self, config: object) -> int:
+        """Trailing window indicators are computed over (default: required).
+
+        Recursive indicators (EMA/RSI) seeded on a minimal window are far
+        from converged, so strategies with recursive state override this
+        with a longer warm-up buffer (audit S-2). Callers feed exactly
+        this many trailing candles; ``required_history`` remains the
+        "enough data to signal at all" threshold.
+        """
+        return self.required_history(config)
+
     @abstractmethod
     def evaluate(
         self,
@@ -42,3 +55,21 @@ class Strategy(ABC):
         identical decisions. Config changes apply at the next completed
         candle (the caller evaluates per candle), never mid-bucket.
         """
+
+
+def find_data_gap(candles: list[Candle]) -> tuple[datetime, datetime] | None:
+    """First non-contiguous step in ``candles``, or None when contiguous.
+
+    Returns ``(expected_start, actual_start)`` for the first candle that
+    does not start exactly one granularity step after its predecessor.
+    Indicators assume one step per candle; a hole silently collapses time
+    (audit D-1), so callers refuse to decide instead.
+    """
+    if len(candles) < 2:
+        return None
+    step = timedelta(seconds=granularity_seconds(candles[0].granularity))
+    for previous, current in zip(candles, candles[1:], strict=False):
+        expected = previous.start_time + step
+        if current.start_time != expected:
+            return expected, current.start_time
+    return None

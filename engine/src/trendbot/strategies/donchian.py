@@ -23,7 +23,7 @@ from decimal import Decimal
 from typing import ClassVar, TypedDict
 
 from trendbot.market_data.candles import Candle
-from trendbot.strategies.base import Strategy
+from trendbot.strategies.base import Strategy, find_data_gap
 from trendbot.strategies.config import DonchianConfig, StrategyConfigError
 from trendbot.strategies.decisions import (
     FLAT_POSITION,
@@ -105,6 +105,21 @@ class DonchianStrategy(Strategy):
                     f"Not enough candle history yet for {config.product_id} at "
                     f"{config.timeframe} (need {self.required_history(config)} candles "
                     f"before signals are enabled; have {len(candles)}). No signal."
+                ),
+            )
+
+        gap = find_data_gap(candles)
+        if gap is not None:
+            expected, actual = gap
+            return self._decision(
+                self._base(decision_candle, config, {}),
+                signal=SignalType.HOLD,
+                reason_code="data_gap",
+                explanation=(
+                    f"Candle history for {config.product_id} at {config.timeframe} "
+                    f"has a gap (expected a candle at {expected.isoformat()}, found "
+                    f"{actual.isoformat()}). No decision until the series is "
+                    "contiguous again."
                 ),
             )
 

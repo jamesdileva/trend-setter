@@ -6,7 +6,11 @@ Exact semantics (implementation.md §8):
   ``fast[t] > slow[t]``; bearish is the mirror image;
 - entry candidate: bullish cross AND RSI below the configured entry
   ceiling. A bullish cross blocked by the filter becomes an explicit HOLD
-  with its own reason — never a silent drop;
+  with its own reason — never a silent drop. With ``entry_window_candles``
+  > 1 a cross also remains actionable for that many candles while flat
+  and still above the slow EMA (audit S-3: recovers entries missed while
+  the app was off); a non-contiguous candle window yields an explicit
+  ``data_gap`` HOLD (audit D-1);
 - exit candidate: bearish cross (RSI is not a condition for exits), or the
   optional RSI exit floor while in a position (disabled by default);
 - duplicate-entry guard: a BUY while already long becomes HOLD;
@@ -22,7 +26,7 @@ from datetime import datetime
 from typing import ClassVar, TypedDict
 
 from trendbot.market_data.candles import Candle
-from trendbot.strategies.base import Strategy
+from trendbot.strategies.base import Strategy, find_data_gap
 from trendbot.strategies.config import EmaRsiConfig, StrategyConfigError
 from trendbot.strategies.decisions import (
     FLAT_POSITION,
@@ -61,6 +65,32 @@ def detect_crossover(
     return None
 
 
+def recent_bullish_cross_age(
+    fast: list[float | None], slow: list[float | None], window: int
+) -> int | None:
+    """Bars-ago of the newest bullish cross within ``window``, or None.
+
+    Age 0 is an exact cross on the last candle. A cross counts only when
+    every involved value is present and the fast EMA is still above the
+    slow EMA on the last candle (audit S-3 recent-cross policy).
+    """
+    if window < 1 or len(fast) != len(slow) or len(fast) < 2:
+        return None
+    if fast[-1] is None or slow[-1] is None or fast[-1] <= slow[-1]:
+        return None
+    for age in range(min(window, len(fast) - 1)):
+        index = len(fast) - 1 - age
+        prev_fast, prev_slow = fast[index - 1], slow[index - 1]
+        cur_fast, cur_slow = fast[index], slow[index]
+        if None in (prev_fast, prev_slow, cur_fast, cur_slow):
+            continue
+        assert prev_fast is not None and prev_slow is not None
+        assert cur_fast is not None and cur_slow is not None
+        if prev_fast <= prev_slow and cur_fast > cur_slow:
+            return age
+    return None
+
+
 class _DecisionBase(TypedDict):
     """Fields every decision of this strategy shares."""
 
@@ -92,6 +122,14 @@ class EmaRsiStrategy(Strategy):
         # RSI needs rsi_period+2 closes for a value at t-1.
         return max(config.slow_ema_period + 1, config.rsi_period + 2)
 
+    def warmup_history(self, config: object) -> int:
+        assert isinstance(config, EmaRsiConfig)
+        # Audit S-2: a trailing window of exactly required_history seeds
+        # EMA(slow) with one recursive update, making it effectively an
+        # SMA. Compute indicators over ~5x the slowest period instead so
+        # the seed has converged (250 candles for the 20/50 baseline).
+        return max(self.required_history(config), 5 * config.slow_ema_period)
+
     def evaluate(
         self,
         candles: list[Candle],
@@ -118,6 +156,22 @@ class EmaRsiStrategy(Strategy):
                     f"Not enough candle history yet for {config.product_id} at "
                     f"{config.timeframe} (need {self.required_history(config)} candles "
                     f"before signals are enabled; have {len(candles)}). No signal."
+                ),
+            )
+
+        gap = find_data_gap(candles)
+        if gap is not None:
+            expected, actual = gap
+            return self._decision(
+                self._base(decision_candle, config, {}),
+                signal=SignalType.HOLD,
+                reason_code="data_gap",
+                explanation=(
+                    f"Candle history for {config.product_id} at {config.timeframe} "
+                    f"has a gap (expected a candle at {expected.isoformat()}, found "
+                    f"{actual.isoformat()}). No decision until the series is "
+                    "contiguous again — indicators would otherwise treat missing "
+                    "time as single steps."
                 ),
             )
 
@@ -154,6 +208,39 @@ class EmaRsiStrategy(Strategy):
                         "exit candidate."
                     ),
                 )
+            # Recent-cross recovery (audit S-3): flat, still above the slow
+            # EMA, and a bullish cross within the configured entry window —
+            # e.g. the cross candle passed while the app was off, or its RSI
+            # was blocked then and has since cooled.
+            if known_position.side != "long":
+                age = recent_bullish_cross_age(
+                    fast_series, slow_series, config.entry_window_candles
+                )
+                if age is not None and age > 0:
+                    if rsi_now is not None and rsi_now >= config.rsi_entry_ceiling:
+                        return self._decision(
+                            base,
+                            signal=SignalType.HOLD,
+                            reason_code="bullish_crossover_recent_rsi_blocked",
+                            explanation=(
+                                f"A bullish crossover {age} candle(s) ago is still "
+                                f"within the entry window, but RSI ({rsi_now:.1f}) is "
+                                f"at or above the entry ceiling "
+                                f"({config.rsi_entry_ceiling:g}). No entry."
+                            ),
+                        )
+                    return self._decision(
+                        base,
+                        signal=SignalType.BUY,
+                        reason_code="bullish_crossover_recent_rsi_ok",
+                        explanation=(
+                            f"Bullish crossover {age} candle(s) ago is still within "
+                            f"the {config.entry_window_candles}-candle entry window "
+                            "and the fast EMA remains above the slow EMA with RSI "
+                            "passing the entry filter — recovering a possibly "
+                            "missed entry (audit S-3)."
+                        ),
+                    )
             return self._decision(
                 base,
                 signal=SignalType.HOLD,

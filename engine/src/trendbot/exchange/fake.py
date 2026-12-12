@@ -76,7 +76,16 @@ def supported_products() -> list[str]:
 class FakeExchangeAdapter(ExchangeAdapter):
     """In-memory adapter with deterministic fixture data."""
 
-    def __init__(self, starting_balance: Decimal = Decimal("10000.00")) -> None:
+    def __init__(
+        self,
+        starting_balance: Decimal = Decimal("10000.00"),
+        *,
+        fee_rate: Decimal = Decimal("0.01"),
+    ) -> None:
+        # Commission charged by simulate_fill. PaperTradingEngine syncs
+        # this from its FeeAssumptions so paper and backtest share one
+        # fee model (audit P-2); default preserves historical fixtures.
+        self.fee_rate = fee_rate
         self._accounts = [
             AccountBalance(currency="USD", available=starting_balance, hold=Decimal("0")),
             AccountBalance(currency="BTC", available=Decimal("0.5"), hold=Decimal("0")),
@@ -241,7 +250,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
             side=OrderSide(snapshot.side),
             price=price,
             size=fill_size,
-            commission=price * fill_size * Decimal("0.01"),
+            commission=price * fill_size * self.fee_rate,
             trade_time=when or datetime.now(UTC),
         )
         self._fills.append(fill)

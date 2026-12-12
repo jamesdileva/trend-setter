@@ -76,6 +76,26 @@ class TestRiskLimits:
         decision = RiskManager().check_entry(context(cooldown_active=True))
         assert not decision.allowed and decision.reason_code == "cooldown_active"
 
+    def test_estimated_fee_counts_toward_affordability(self):
+        # Audit B-2: fills debit notional + fee, so the gate must cover both.
+        manager = RiskManager()
+        short = manager.check_entry(
+            context(
+                quote_notional=Decimal("400"),
+                cash_available=Decimal("420"),
+                estimated_fee=Decimal("30"),
+            )
+        )
+        assert not short.allowed and short.reason_code == "insufficient_cash"
+        covered = manager.check_entry(
+            context(
+                quote_notional=Decimal("400"),
+                cash_available=Decimal("420"),
+                estimated_fee=Decimal("20"),
+            )
+        )
+        assert covered.allowed
+
     def test_per_order_cap(self):
         manager = RiskManager(limits=RiskLimits(max_order_quote=Decimal("300")))
         decision = manager.check_entry(context(quote_notional=Decimal("400")))

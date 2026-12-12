@@ -96,6 +96,14 @@ class TestBreakoutDecisions:
         assert DonchianStrategy().required_history(config()) == 21
         assert DonchianStrategy().required_history(config(entry_lookback=55)) == 56
 
+    def test_data_gap_holds_instead_of_deciding(self):
+        # Audit D-1: a missing hour inside the window refuses the decision.
+        history = candles([100] * 25 + [130])
+        holed = history[:10] + history[11:]
+        decision = DonchianStrategy().evaluate(holed, config(), position=None)
+        assert decision.signal == SignalType.HOLD
+        assert decision.reason_code == "data_gap"
+
 
 class TestValidation:
     def test_exit_channel_must_be_shorter_than_entry(self):
