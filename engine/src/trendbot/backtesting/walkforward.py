@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from typing import cast
 
 from trendbot.backtesting.assumptions import FeeAssumptions
 from trendbot.backtesting.engine import BacktestEngine, TradeRecord
@@ -170,7 +171,7 @@ def run_walk_forward(
             scored.append((candidate, train_result.metrics.net_return_pct, fold_dd))
         selected, _, _ = max(scored, key=lambda item: (item[1], -item[2]))
         selected_info = per_candidate[selected.label]
-        selected_trades_fold = selected_info.pop("_trades")  # type: ignore[assignment]
+        selected_trades_fold = cast(list[TradeRecord], selected_info.pop("_trades"))
         for info in per_candidate.values():
             info.pop("_trades", None)
             info.pop("_train_net", None)
@@ -179,7 +180,7 @@ def run_walk_forward(
             Decimal(str(selected_info["fold_return_pct"])) / Decimal(100)
         )
         selected_labels.append(selected.label)
-        pooled_trades.extend(selected_trades_fold)  # type: ignore[arg-type]
+        pooled_trades.extend(selected_trades_fold)
         folds.append(
             {
                 "fold": fold_index + 1,
