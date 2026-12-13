@@ -114,6 +114,43 @@ class TestSignalPersistence:
         assert again.config_hash == first.config_hash
 
 
+class TestPerProductConfigs:
+    """Sprint 21 (audit P-1): one active config per product coexists."""
+
+    def test_btc_and_eth_actives_coexist(self, db):
+        engine = StrategyEngine(db)
+        engine.set_config(product_id="BTC-USD", timeframe="1h", rsi_entry_ceiling=70.0)
+        engine.set_config(product_id="ETH-USD", timeframe="1h", rsi_entry_ceiling=80.0)
+        btc = engine.current_config("BTC-USD")
+        eth = engine.current_config("ETH-USD")
+        assert btc is not None and btc.rsi_entry_ceiling == 70.0
+        assert eth is not None and eth.rsi_entry_ceiling == 80.0
+        # No-arg primary remains BTC (legacy single-config behavior).
+        assert engine.current_config() == btc
+        from sqlalchemy import select
+
+        from trendbot.database.models import StrategyConfig
+
+        with db.session() as session:
+            actives = session.scalars(
+                select(StrategyConfig).where(StrategyConfig.is_active.is_(True))
+            ).all()
+        assert len(actives) == 2
+
+    def test_resaving_one_product_keeps_the_other_active(self, db):
+        engine = StrategyEngine(db)
+        engine.set_config(product_id="BTC-USD", timeframe="1h", rsi_entry_ceiling=70.0)
+        engine.set_config(product_id="ETH-USD", timeframe="1h", rsi_entry_ceiling=80.0)
+        engine.set_config(product_id="BTC-USD", timeframe="1h", rsi_entry_ceiling=60.0)
+        assert engine.current_config("BTC-USD").rsi_entry_ceiling == 60.0  # type: ignore[union-attr]
+        assert engine.current_config("ETH-USD").rsi_entry_ceiling == 80.0  # type: ignore[union-attr]
+
+    def test_unconfigured_product_has_no_active_config(self, db):
+        engine = StrategyEngine(db)
+        engine.set_config(product_id="BTC-USD", timeframe="1h")
+        assert engine.current_config("ETH-USD") is None
+
+
 class TestMigration0002:
     def test_signals_table_carries_the_unique_constraint(self, db):
         inspector = sa_inspect(db.engine)

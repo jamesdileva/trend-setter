@@ -486,9 +486,13 @@ def create_app(
         return JSONResponse(status_code=200, content=result)
 
     @app.get("/strategy/current", dependencies=[Depends(require_local_token)])
-    def current_strategy() -> dict[str, object]:
-        """The active strategy configuration, or not-configured status."""
-        config = strategy_engine.current_config()
+    def current_strategy(product_id: str | None = None) -> dict[str, object]:
+        """The active strategy configuration, or not-configured status.
+
+        ``product_id`` selects that product's active config (Sprint 21);
+        omitted returns the primary (BTC-USD) config as before.
+        """
+        config = strategy_engine.current_config(product_id)
         if config is None:
             return {"configured": False}
         return {

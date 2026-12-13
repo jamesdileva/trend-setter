@@ -294,19 +294,37 @@ class SettingsRepository:
 
 
 class StrategyConfigRepository:
-    """Versioned strategy configurations with a single active version."""
+    """Versioned strategy configurations, one active per (name, product).
+
+    Sprint 21 (audit P-1): multiple products may each have an active
+    configuration under the same strategy name. The active product is
+    parsed from ``config_json["product_id"]`` (no schema change);
+    ``product_id=None`` keeps the legacy latest-active semantics.
+    """
 
     def __init__(self, database: Database) -> None:
         self._db = database
 
-    def get_active(self, name: str) -> StrategyConfig | None:
+    @staticmethod
+    def _row_product(row: StrategyConfig) -> str | None:
+        value = row.config_json.get("product_id") if isinstance(row.config_json, dict) else None
+        return value if isinstance(value, str) else None
+
+    def get_active(self, name: str, product_id: str | None = None) -> StrategyConfig | None:
         with self._db.session() as session:
-            return session.scalars(
-                select(StrategyConfig)
-                .where(StrategyConfig.name == name, StrategyConfig.is_active.is_(True))
-                .order_by(StrategyConfig.version.desc())
-                .limit(1)
-            ).first()
+            rows = list(
+                session.scalars(
+                    select(StrategyConfig)
+                    .where(StrategyConfig.name == name, StrategyConfig.is_active.is_(True))
+                    .order_by(StrategyConfig.version.desc())
+                )
+            )
+            if product_id is None:
+                return rows[0] if rows else None
+            for row in rows:  # newest first
+                if self._row_product(row) == product_id:
+                    return row
+            return None
 
     def get_by_hash(self, name: str, config_hash: str) -> StrategyConfig | None:
         with self._db.session() as session:
@@ -332,12 +350,18 @@ class StrategyConfigRepository:
                     StrategyConfig.config_hash == config_hash,
                 )
             ).first()
+            # Sprint 21: deactivate only the same product's active row(s);
+            # other products' actives stay live (multi-product paper).
+            new_product = (
+                config_json.get("product_id") if isinstance(config_json, dict) else None
+            )
             for row in session.scalars(
                 select(StrategyConfig).where(
                     StrategyConfig.name == name, StrategyConfig.is_active.is_(True)
                 )
             ):
-                row.is_active = False
+                if new_product is None or self._row_product(row) in (new_product, None):
+                    row.is_active = False
             if existing is not None:
                 existing.is_active = True
                 return existing

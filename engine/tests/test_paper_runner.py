@@ -376,3 +376,110 @@ class TestPaperTimeframes:
         runner.cycle()  # second cycle must not re-notify the same config
         problems = [p for p in notifier.problems if p[0] == "paper_config_error"]
         assert len(problems) == 1
+
+
+class TestMultiProduct:
+    """Sprint 21 (audit P-1): per-product engines on shared cash."""
+
+    @staticmethod
+    def product_candles(product_id: str, count: int) -> list[Candle]:
+        closes = [Decimal(60)] * 49 + [Decimal(55)] + [
+            Decimal(200 + index - 50) for index in range(50, count)
+        ]
+        return [
+            Candle(
+                product_id=product_id,
+                granularity="ONE_HOUR",
+                start_time=START + index * HOURLY,
+                open=close,
+                high=close + 1,
+                low=close - 1,
+                close=close,
+                volume=Decimal(1),
+            )
+            for index, close in enumerate(closes[:count])
+        ]
+
+    @classmethod
+    def add_upto(cls, db, product_id: str, count: int) -> None:
+        repo = CandleRepository(db)
+        stored = repo.get_range(
+            product_id, "ONE_HOUR", START, START + count * HOURLY
+        )
+        fresh = cls.product_candles(product_id, count)[len(stored) :]
+        if fresh:
+            repo.upsert_many(fresh)
+
+    def test_btc_and_eth_engines_both_trade_on_shared_cash(self, db):
+        from trendbot.paper.account import PaperAccount
+
+        # Fund $2000 so BOTH same-cycle fills are affordable on shared
+        # cash (with $1000, BTC fills first and ETH's pending fill rightly
+        # aborts at fill-time affordability re-check — Sprint 17 P-3).
+        PaperAccount(db).ensure_session(starting_quote=Decimal("2000"))
+        engine = StrategyEngine(db)
+        engine.set_config(product_id="BTC-USD", timeframe="1h", rsi_entry_ceiling=97.0)
+        engine.set_config(product_id="ETH-USD", timeframe="1h", rsi_entry_ceiling=97.0)
+        clock = {"now": START + 50 * HOURLY}
+        runner = PaperLoopRunner(
+            db,
+            products=("BTC-USD", "ETH-USD"),
+            now_provider=lambda: clock["now"],
+            assumptions=FeeAssumptions(),
+        )
+        for count in (50, 51, 52):
+            clock["now"] = START + count * HOURLY
+            self.add_upto(db, "BTC-USD", count)
+            self.add_upto(db, "ETH-USD", count)
+            runner.cycle()
+        assert set(runner._engines) == {"BTC-USD", "ETH-USD"}
+        btc = PositionRepository(db).get("BTC-USD")
+        eth = PositionRepository(db).get("ETH-USD")
+        assert btc is not None and (btc.size or Decimal(0)) > 0
+        assert eth is not None and (eth.size or Decimal(0)) > 0
+        cash = PaperAccount(db).cash()
+        # 2 x (2.5 @ 201.201 incl. default slippage + 1% fee) debited once each.
+        assert cash == pytest.approx(Decimal("983.935"), abs=Decimal("0.01"))
+        by_product = runner.status.details["by_product"]
+        assert set(by_product) == {"BTC-USD", "ETH-USD"}
+        assert runner._engine is runner._engines["BTC-USD"]  # primary alias
+
+    def test_unconfigured_product_gets_no_engine(self, db):
+        engine = StrategyEngine(db)
+        engine.set_config(product_id="BTC-USD", timeframe="1h", rsi_entry_ceiling=97.0)
+        clock = {"now": START + 50 * HOURLY}
+        runner = PaperLoopRunner(
+            db,
+            products=("BTC-USD", "ETH-USD"),
+            now_provider=lambda: clock["now"],
+            assumptions=FeeAssumptions(),
+        )
+        self.add_upto(db, "BTC-USD", 50)
+        runner.cycle()
+        assert set(runner._engines) == {"BTC-USD"}
+        assert runner.status.running is True
+
+    def test_bad_timeframe_for_one_product_does_not_stop_other(self, db):
+        from trendbot.database.repositories import StrategyConfigRepository
+        from trendbot.strategies.config import EmaRsiConfig
+
+        engine = StrategyEngine(db)
+        engine.set_config(product_id="BTC-USD", timeframe="1h", rsi_entry_ceiling=97.0)
+        eth1m = EmaRsiConfig(product_id="ETH-USD", timeframe="1m")
+        StrategyConfigRepository(db).save_active(
+            name="ema_rsi_baseline",
+            config_json=eth1m.to_dict(),
+            config_hash=eth1m.config_hash(),
+        )
+        clock = {"now": START + 50 * HOURLY}
+        runner = PaperLoopRunner(
+            db,
+            products=("BTC-USD", "ETH-USD"),
+            now_provider=lambda: clock["now"],
+            assumptions=FeeAssumptions(),
+        )
+        self.add_upto(db, "BTC-USD", 50)
+        runner.cycle()
+        assert set(runner._engines) == {"BTC-USD"}
+        assert "config_error:ETH-USD" in runner.status.details
+        assert runner.status.running is True

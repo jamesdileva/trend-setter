@@ -98,8 +98,19 @@ class StrategyEngine:
             "config": asdict(config),
         }
 
-    def current_config(self) -> EmaRsiConfig | None:
-        """The active configuration, or None when nothing is configured yet."""
+    def current_config(self, product_id: str | None = None) -> EmaRsiConfig | None:
+        """The active configuration for ``product_id`` (Sprint 21), or None.
+
+        Without a product, returns the primary config: BTC-USD's active
+        config when one exists, else the latest active config overall
+        (legacy single-product behavior).
+        """
+        if product_id is not None:
+            row = self._configs.get_active(STRATEGY_NAME, product_id)
+            return self._config_from_row(row.config_json) if row is not None else None
+        btc = self.current_config("BTC-USD")
+        if btc is not None:
+            return btc
         row = self._configs.get_active(STRATEGY_NAME)
         if row is None:
             return None
@@ -113,7 +124,9 @@ class StrategyEngine:
         repository). The config row is resolved by the decision's hash; a
         missing row is saved as the active config, mirroring ``evaluate``.
         """
-        config = self.current_config()
+        # Resolve against the decision's own product (Sprint 21): each
+        # product has its own active config row.
+        config = self.current_config(decision.product_id)
         if config is None or decision.config_hash != config.config_hash():
             return  # decision made under a different config; don't mislabel it
         config_row = self._configs.get_by_hash(STRATEGY_NAME, decision.config_hash)
@@ -135,13 +148,16 @@ class StrategyEngine:
         indicator parameters always come from the active config. Repeated
         evaluation of the same candle does not duplicate signal rows.
         """
-        config = self.current_config()
-        if config is None:
+        primary = self.current_config()
+        if primary is None:
             raise StrategyNotConfiguredError(
                 "No strategy is configured yet. Set the strategy parameters first."
             )
         strategy = self._strategy()
-        product = product_id or config.product_id
+        product = product_id or primary.product_id
+        # Sprint 21: prefer the requested product's own active config;
+        # fall back to the primary's parameters (legacy override behavior).
+        config = self.current_config(product) or primary
         engine_timeframe = timeframe or config.timeframe
         granularity = granularity_for_timeframe(engine_timeframe)
         seconds = granularity_seconds(granularity)
