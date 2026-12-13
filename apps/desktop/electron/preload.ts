@@ -19,7 +19,8 @@ const api = {
   testCoinbase: () => ipcRenderer.invoke("coinbase:test"),
   disconnectCoinbase: () => ipcRenderer.invoke("coinbase:disconnect"),
   getMarketDataStatus: () => ipcRenderer.invoke("market-data:get-status"),
-  getStrategyCurrent: () => ipcRenderer.invoke("strategy:get-current"),
+  getStrategyCurrent: (productId?: string) =>
+    ipcRenderer.invoke("strategy:get-current", { productId }),
   saveStrategyConfig: (payload: Record<string, unknown>) =>
     ipcRenderer.invoke("strategy:save-config", payload),
   evaluateStrategy: (payload: Record<string, unknown>) =>
@@ -32,8 +33,8 @@ const api = {
   paperControl: (path: string, body: Record<string, unknown>) =>
     ipcRenderer.invoke("paper:control", { path, body }),
   getPaperStatus: () => ipcRenderer.invoke("paper:status"),
-  getCandles: (timeframe: string) =>
-    ipcRenderer.invoke("candles:get", { timeframe }),
+  getCandles: (productId: string, timeframe: string) =>
+    ipcRenderer.invoke("candles:get", { productId, timeframe }),
   getEmailNotifications: () => ipcRenderer.invoke("notifications:get-email"),
   saveEmailNotifications: (payload: Record<string, unknown>) =>
     ipcRenderer.invoke("notifications:save-email", payload),

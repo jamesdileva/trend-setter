@@ -37,6 +37,10 @@ class TestPaperEndpoints:
             assert "PAPER TRADING" in status["warning"]
             assert status["cash"] == "1000"
             assert status["position"]["side"] == "flat"
+            # Sprint 24: per-product positions list alongside legacy field.
+            by_product = {p["product_id"]: p for p in status["positions"]}
+            assert set(by_product) == {"BTC-USD", "ETH-USD"}
+            assert by_product["ETH-USD"]["side"] == "flat"
             # Paper balances are never presented as exchange balances.
             assert "exchange" not in status["warning"].lower().replace("never", "")
 

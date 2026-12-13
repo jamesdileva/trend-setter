@@ -40,7 +40,13 @@ function toChartTime(iso: string): UTCTimestamp {
   return Math.floor(new Date(iso).getTime() / 1000) as UTCTimestamp;
 }
 
-export function CandleChart({ timeframe = "5m" }: { timeframe?: string }) {
+export function CandleChart({
+  productId = "BTC-USD",
+  timeframe = "1d",
+}: {
+  productId?: string;
+  timeframe?: string;
+}) {
   const api = getDesktopApi();
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -87,7 +93,7 @@ export function CandleChart({ timeframe = "5m" }: { timeframe?: string }) {
 
     const fetchData = (): void => {
       void api
-        .getCandles(timeframe)
+        .getCandles(productId, timeframe)
         .then((response) => {
           if (cancelled) return;
           if (!response || response.status !== 200) {
@@ -142,13 +148,13 @@ export function CandleChart({ timeframe = "5m" }: { timeframe?: string }) {
       chart.remove();
       chartRef.current = null;
     };
-  }, [api, timeframe]);
+  }, [api, productId, timeframe]);
 
   return (
     <div>
       {latestPrice && (
         <p className="meta chart-price">
-          BTC-USD: <b>{latestPrice}</b>
+          {productId}: <b>{latestPrice}</b>
           {latestTime && ` · as of ${latestTime.replace("T", " ").slice(0, 16)} UTC`}
         </p>
       )}

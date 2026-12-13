@@ -119,6 +119,34 @@ body {
   outline: 1px solid var(--accent);
 }
 
+.market-picker {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.market-picker label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.market-picker select {
+  background: #12151c;
+  color: var(--text);
+  border: 1px solid #262d3d;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+
+.market-picker select:focus {
+  outline: 1px solid var(--accent);
+}
+
 .decision {
   margin-top: 14px;
   padding-top: 12px;

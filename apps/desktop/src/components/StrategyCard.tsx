@@ -27,12 +27,19 @@ interface Draft {
 
 const DEFAULT_DRAFT: Draft = { fast: "20", slow: "50", rsi: "14", ceiling: "70" };
 
-export function StrategyCard() {
+export function StrategyCard({
+  productId,
+  timeframe,
+}: {
+  productId: string;
+  timeframe: string;
+}) {
   const api = getDesktopApi();
   const [config, setConfig] = useState<StrategyConfigView | null>(null);
   const [loop, setLoop] = useState<PaperLoopStatus | null>(null);
   const [draft, setDraft] = useState<Draft>(DEFAULT_DRAFT);
-  const draftLoaded = useRef(false);
+  // Product the draft was initialized from; switching products re-seeds it.
+  const draftLoadedFor = useRef<string | null>(null);
   const [decision, setDecision] = useState<StrategyDecisionView | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -44,19 +51,23 @@ export function StrategyCard() {
     let cancelled = false;
     // The active config rarely changes, but recent_signals (the automated
     // decision history) grows every candle — poll so the history stays live.
+    if (draftLoadedFor.current !== productId) {
+      draftLoadedFor.current = null;
+      setDecision(null);
+    }
     const refresh = (): void => {
       void api
-        .getStrategyCurrent()
+        .getStrategyCurrent(productId)
         .then((response) => {
           if (cancelled || !response || typeof response.body !== "object" || response.body === null) {
             return;
           }
           const view = response.body as StrategyConfigView;
           setConfig(view);
-          if (view.config && !draftLoaded.current) {
-            // Initialize the editable fields once; the poll must not clobber
-            // values the user is typing.
-            draftLoaded.current = true;
+          if (view.config && draftLoadedFor.current !== productId) {
+            // Initialize the editable fields once per product; the poll
+            // must not clobber values the user is typing.
+            draftLoadedFor.current = productId;
             setDraft({
               fast: String(view.config.fast_ema_period),
               slow: String(view.config.slow_ema_period),
@@ -73,7 +84,7 @@ export function StrategyCard() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [api]);
+  }, [api, productId]);
 
   // The automated loop's liveness: last decision, last evaluated candle.
   useEffect(() => {
@@ -103,8 +114,8 @@ export function StrategyCard() {
     setNotice(null);
     try {
       const response = await api.saveStrategyConfig({
-        product_id: config?.config?.product_id ?? "BTC-USD",
-        timeframe: config?.config?.timeframe ?? "1h",
+        product_id: productId,
+        timeframe,
         fast_ema_period: Number(draft.fast),
         slow_ema_period: Number(draft.slow),
         rsi_period: Number(draft.rsi),
@@ -113,7 +124,7 @@ export function StrategyCard() {
       const body = (response?.body ?? {}) as { status?: string; message?: string; version?: number };
       if (response?.status === 200) {
         setNotice({ kind: "ok", text: `Saved. The new settings apply from the next completed candle (version ${body.version ?? 1}).` });
-        const refreshed = await api.getStrategyCurrent();
+        const refreshed = await api.getStrategyCurrent(productId);
         if (refreshed && typeof refreshed.body === "object" && refreshed.body !== null) {
           setConfig(refreshed.body as StrategyConfigView);
         }
@@ -125,7 +136,7 @@ export function StrategyCard() {
     } finally {
       setBusy(false);
     }
-  }, [api, config, draft]);
+  }, [api, draft, productId, timeframe]);
 
   const handleEvaluate = useCallback(async () => {
     if (!api) {
@@ -134,7 +145,7 @@ export function StrategyCard() {
     setBusy(true);
     setNotice(null);
     try {
-      const response = await api.evaluateStrategy({});
+      const response = await api.evaluateStrategy({ product_id: productId, timeframe });
       const body = (response?.body ?? {}) as StrategyDecisionView;
       setDecision(body);
     } catch {
@@ -142,7 +153,7 @@ export function StrategyCard() {
     } finally {
       setBusy(false);
     }
-  }, [api]);
+  }, [api, productId, timeframe]);
 
   const configured = config?.configured === true;
 
@@ -229,7 +240,8 @@ export function StrategyCard() {
           </>
         ) : (
           <p className="meta">
-            No strategy is saved yet — the automated loop starts once you save settings below.
+            No strategy is saved for {productId} yet — save settings below to create one
+            (it starts evaluating on the next completed {timeframe} candle).
           </p>
         )}
       </div>

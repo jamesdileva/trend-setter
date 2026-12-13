@@ -49,7 +49,13 @@ function MetricRow({ label, value }: { label: string; value: string }) {
   );
 }
 
-export function BacktestCard() {
+export function BacktestCard({
+  productId,
+  timeframe,
+}: {
+  productId: string;
+  timeframe: string;
+}) {
   const api = getDesktopApi();
   const [summary, setSummary] = useState<BacktestSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -63,8 +69,8 @@ export function BacktestCard() {
     setError(null);
     try {
       const response = (await api.runBacktest({
-        product_id: "BTC-USD",
-        timeframe: "1h",
+        product_id: productId,
+        timeframe,
       })) as EngineResponse | null;
       const body = (response?.body ?? {}) as BacktestSummary;
       if (response?.status === 200) {
@@ -77,7 +83,7 @@ export function BacktestCard() {
     } finally {
       setBusy(false);
     }
-  }, [api]);
+  }, [api, productId, timeframe]);
 
   const result = summary?.result;
 
@@ -91,7 +97,7 @@ export function BacktestCard() {
       </p>
       <div className="controls">
         <button type="button" onClick={() => void handleRun()} disabled={busy}>
-          {busy ? "Running…" : "Run simulation (BTC-USD @ 1h)"}
+          {busy ? "Running…" : `Run simulation (${productId} @ ${timeframe})`}
         </button>
       </div>
 

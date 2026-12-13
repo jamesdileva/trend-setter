@@ -90,7 +90,14 @@ if (!gotLock) {
     ipcMain.handle("coinbase:test", () => supervisor?.engineRequest("/coinbase/test-connection", "POST"));
     ipcMain.handle("coinbase:disconnect", () => supervisor?.engineRequest("/coinbase/disconnect", "POST"));
     ipcMain.handle("market-data:get-status", () => supervisor?.engineRequest("/market-data/status"));
-    ipcMain.handle("strategy:get-current", () => supervisor?.engineRequest("/strategy/current"));
+    ipcMain.handle("strategy:get-current", (_event, payload?: { productId?: string }) => {
+      const productId = payload?.productId;
+      const query =
+        productId === "BTC-USD" || productId === "ETH-USD"
+          ? `?product_id=${productId}`
+          : "";
+      return supervisor?.engineRequest(`/strategy/current${query}`);
+    });
     ipcMain.handle("strategy:save-config", (_event, payload: Record<string, unknown>) =>
       supervisor?.engineRequest("/strategy/config", "POST", payload),
     );
@@ -108,9 +115,12 @@ if (!gotLock) {
       supervisor?.engineRequest(payload.path, "POST", payload.body),
     );
     ipcMain.handle("paper:status", () => supervisor?.engineRequest("/paper/status"));
-    ipcMain.handle("candles:get", (_event, payload: { timeframe: string }) =>
-      supervisor?.engineRequest(`/candles?product_id=BTC-USD&timeframe=${payload.timeframe}`),
-    );
+    ipcMain.handle("candles:get", (_event, payload: { productId?: string; timeframe: string }) => {
+      const productId = payload.productId === "ETH-USD" ? "ETH-USD" : "BTC-USD";
+      return supervisor?.engineRequest(
+        `/candles?product_id=${productId}&timeframe=${payload.timeframe}`,
+      );
+    });
     ipcMain.handle("notifications:get-email", () =>
       supervisor?.engineRequest("/notifications/email"),
     );

@@ -1,6 +1,13 @@
 import { useEffect, useState } from "react";
 import type { EngineStatus, MarketDataStatus } from "../types/electron";
 import { getDesktopApi } from "../services/desktopApi";
+import {
+  PRODUCTS,
+  TIMEFRAMES,
+  TIMEFRAME_LABELS,
+  type ProductId,
+  type Timeframe,
+} from "./selection";
 import { BacktestCard } from "../components/BacktestCard";
 import { StrategyCompareCard } from "../components/StrategyCompareCard";
 import { CandleChart } from "../components/CandleChart";
@@ -37,6 +44,10 @@ function feedLabel(status: MarketDataStatus | null): string {
 export function App() {
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [marketStatus, setMarketStatus] = useState<MarketDataStatus | null>(null);
+  // Sprint 24: one market selection drives chart, strategy, backtest and
+  // compare. Defaults match the saved daily configs.
+  const [productId, setProductId] = useState<ProductId>("BTC-USD");
+  const [timeframe, setTimeframe] = useState<Timeframe>("1d");
   const api = getDesktopApi();
 
   useEffect(() => {
@@ -107,7 +118,35 @@ export function App() {
       </section>
 
       <section className="card" aria-live="polite">
-        <h2>Market data</h2>
+        <h2>Market</h2>
+        <div className="market-picker">
+          <label>
+            Product
+            <select
+              value={productId}
+              onChange={(event) => setProductId(event.target.value as ProductId)}
+            >
+              {PRODUCTS.map((product) => (
+                <option key={product} value={product}>
+                  {product}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Timeframe
+            <select
+              value={timeframe}
+              onChange={(event) => setTimeframe(event.target.value as Timeframe)}
+            >
+              {TIMEFRAMES.map((tf) => (
+                <option key={tf} value={tf}>
+                  {tf} — {TIMEFRAME_LABELS[tf]}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
         <p className={`meta ${marketStatus?.state && marketStatus.state !== "connected" ? "warn" : ""}`}>
           {feedLabel(marketStatus)}
         </p>
@@ -116,16 +155,16 @@ export function App() {
             {marketStatus.last_error}
           </p>
         )}
-        <CandleChart timeframe="5m" />
+        <CandleChart productId={productId} timeframe={timeframe} />
       </section>
 
       <PaperCard />
 
-      <StrategyCard />
+      <StrategyCard productId={productId} timeframe={timeframe} />
 
-      <BacktestCard />
+      <BacktestCard productId={productId} timeframe={timeframe} />
 
-      <StrategyCompareCard />
+      <StrategyCompareCard productId={productId} timeframe={timeframe} />
 
       <ConnectionCard />
 

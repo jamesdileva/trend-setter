@@ -47,7 +47,13 @@ function returnClass(value: string): string {
  * out-of-sample results. Advisory only — applying a strategy stays a
  * separate, explicit decision in the Strategy card.
  */
-export function StrategyCompareCard() {
+export function StrategyCompareCard({
+  productId,
+  timeframe,
+}: {
+  productId: string;
+  timeframe: string;
+}) {
   const api = getDesktopApi();
   const [result, setResult] = useState<CompareResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -59,8 +65,8 @@ export function StrategyCompareCard() {
     setError(null);
     try {
       const response = (await api.compareStrategies({
-        product_id: "BTC-USD",
-        timeframe: "1h",
+        product_id: productId,
+        timeframe,
       })) as EngineResponse | null;
       const body = (response?.body ?? {}) as CompareResult;
       if (response?.status === 200 && body.status === "comparison_complete") {
@@ -73,7 +79,7 @@ export function StrategyCompareCard() {
     } finally {
       setBusy(false);
     }
-  }, [api]);
+  }, [api, productId, timeframe]);
 
   return (
     <section className="card" aria-live="polite">
@@ -86,7 +92,7 @@ export function StrategyCompareCard() {
       </p>
       <div className="controls">
         <button type="button" onClick={() => void handleCompare()} disabled={busy}>
-          {busy ? "Comparing…" : "Compare strategies (BTC-USD @ 1h)"}
+          {busy ? "Comparing…" : `Compare strategies (${productId} @ ${timeframe})`}
         </button>
       </div>
 

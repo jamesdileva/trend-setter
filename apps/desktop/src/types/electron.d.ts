@@ -42,6 +42,9 @@ export interface StrategyConfigView {
     rsi_period: number;
     rsi_entry_ceiling: number;
     rsi_exit_floor: number | null;
+    entry_window_candles?: number;
+    atr_period?: number;
+    stop_atr_multiple?: number | null;
     config_hash: string;
   };
   recent_signals?: Array<{
@@ -97,7 +100,7 @@ export interface DesktopApi {
   testCoinbase(): Promise<EngineResponse | null>;
   disconnectCoinbase(): Promise<EngineResponse | null>;
   getMarketDataStatus(): Promise<EngineResponse | null>;
-  getStrategyCurrent(): Promise<EngineResponse | null>;
+  getStrategyCurrent(productId?: string): Promise<EngineResponse | null>;
   saveStrategyConfig(payload: Record<string, unknown>): Promise<EngineResponse | null>;
   evaluateStrategy(payload: Record<string, unknown>): Promise<EngineResponse | null>;
   runBacktest(payload: Record<string, unknown>): Promise<EngineResponse | null>;
@@ -105,7 +108,7 @@ export interface DesktopApi {
   compareStrategies(payload: Record<string, unknown>): Promise<EngineResponse | null>;
   paperControl(path: string, body: Record<string, unknown>): Promise<EngineResponse | null>;
   getPaperStatus(): Promise<EngineResponse | null>;
-  getCandles(timeframe: string): Promise<EngineResponse | null>;
+  getCandles(productId: string, timeframe: string): Promise<EngineResponse | null>;
   getEmailNotifications(): Promise<EngineResponse | null>;
   saveEmailNotifications(payload: Record<string, unknown>): Promise<EngineResponse | null>;
   testEmailNotifications(): Promise<EngineResponse | null>;

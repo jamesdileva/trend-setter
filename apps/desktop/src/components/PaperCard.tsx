@@ -2,6 +2,13 @@ import { useCallback, useEffect, useState } from "react";
 import type { EngineResponse } from "../types/electron";
 import { getDesktopApi } from "../services/desktopApi";
 
+interface PaperPosition {
+  product_id: string;
+  size: string;
+  side: string;
+  average_entry_price: string | null;
+}
+
 interface PaperStatus {
   warning: string;
   account_kind: string;
@@ -10,12 +17,8 @@ interface PaperStatus {
   cash: string;
   starting_balance: string;
   session_started_at: string | null;
-  position: {
-    product_id: string;
-    size: string;
-    side: string;
-    average_entry_price: string | null;
-  };
+  position: PaperPosition;
+  positions?: PaperPosition[];
 }
 
 const MODE_LABELS: Record<string, string> = {
@@ -84,17 +87,27 @@ export function PaperCard() {
       <div className="paper-stats">
         <MetricRow label="Mode" value={MODE_LABELS[mode] ?? mode} />
         <MetricRow label="Cash (simulated)" value={status?.cash ?? "—"} />
-        <MetricRow
-          label="Position"
-          value={
-            status
-              ? `${status.position.side} ${status.position.size} ${status.position.product_id}`
-              : "—"
-          }
-        />
-        {status?.position.average_entry_price && (
-          <MetricRow label="Avg entry" value={status.position.average_entry_price} />
-        )}
+        {status?.positions && status.positions.length > 0
+          ? status.positions.map((pos) => (
+              <MetricRow
+                key={pos.product_id}
+                label={`Position (${pos.product_id})`}
+                value={`${pos.side} ${pos.size}${
+                  pos.average_entry_price ? ` @ avg ${pos.average_entry_price}` : ""
+                }`}
+              />
+            ))
+          : status && (
+              <>
+                <MetricRow
+                  label="Position"
+                  value={`${status.position.side} ${status.position.size} ${status.position.product_id}`}
+                />
+                {status.position.average_entry_price && (
+                  <MetricRow label="Avg entry" value={status.position.average_entry_price} />
+                )}
+              </>
+            )}
         <MetricRow label="Session start" value={status?.session_started_at ?? "—"} />
       </div>
 

@@ -67,7 +67,7 @@ from trendbot.market_data.granularity import granularity_for_timeframe, granular
 from trendbot.notifications import EmailSettings, NotificationConfigError, NotificationService
 from trendbot.paper.account import PaperAccount, ResetNotConfirmedError
 from trendbot.security.secret_store import SecretStore
-from trendbot.strategies.config import EmaRsiConfig
+from trendbot.strategies.config import SUPPORTED_PRODUCTS, EmaRsiConfig
 from trendbot.strategies.indicators.ema import ema
 from trendbot.strategies.indicators.rsi import rsi
 
@@ -359,9 +359,23 @@ def create_app(
     def paper_status() -> dict[str, object]:
         """Paper account, position, and mode — always labeled as simulated."""
         mode = trading_controller.current_mode()
-        position = PositionRepository(database).get("BTC-USD")
+        positions_repo = PositionRepository(database)
         cash = paper_account.cash()
-        size = (position.size if position else Decimal(0)) or Decimal(0)
+
+        def position_view(product_id: str) -> dict[str, object]:
+            pos = positions_repo.get(product_id)
+            pos_size = (pos.size if pos else Decimal(0)) or Decimal(0)
+            return {
+                "product_id": product_id,
+                "size": str(pos_size),
+                "side": (pos.side if pos and pos_size else "flat"),
+                "average_entry_price": (
+                    str(pos.average_entry_price)
+                    if pos and pos.average_entry_price
+                    else None
+                ),
+            }
+
         response: dict[str, object] = {
             "warning": PAPER_WARNING_TEXT,
             "account_kind": "paper",
@@ -370,16 +384,10 @@ def create_app(
             "cash": str(cash),
             "starting_balance": str(paper_account.starting_balance()),
             "session_started_at": paper_account.session_started_at(),
-            "position": {
-                "product_id": "BTC-USD",
-                "size": str(size or Decimal(0)),
-                "side": (position.side if position and size else "flat"),
-                "average_entry_price": (
-                    str(position.average_entry_price)
-                    if position and position.average_entry_price
-                    else None
-                ),
-            },
+            # Legacy single-position field (BTC-USD) kept for compatibility;
+            # Sprint 24 adds the per-product list the UI picker renders.
+            "position": position_view("BTC-USD"),
+            "positions": [position_view(pid) for pid in SUPPORTED_PRODUCTS],
             "recent_snapshots": [
                 {
                     "available": str(row.available),
