@@ -189,6 +189,7 @@ class OrderIntent(Base):
     quote_size: Mapped[Decimal | None] = mapped_column(DecimalString, nullable=True)
     limit_price: Mapped[Decimal | None] = mapped_column(DecimalString, nullable=True)
     state: Mapped[str] = mapped_column(String, default="created")
+    account_kind: Mapped[str] = mapped_column(String, default="paper")
     risk_decision: Mapped[str | None] = mapped_column(String, nullable=True)
     risk_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, default=utc_now)

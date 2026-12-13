@@ -116,6 +116,7 @@ export interface DesktopApi {
   compareStrategies(payload: Record<string, unknown>): Promise<EngineResponse | null>;
   paperControl(path: string, body: Record<string, unknown>): Promise<EngineResponse | null>;
   getPaperStatus(): Promise<EngineResponse | null>;
+  getPaperTrades(accountKind: string): Promise<EngineResponse | null>;
   getCandles(productId: string, timeframe: string): Promise<EngineResponse | null>;
   getEmailNotifications(): Promise<EngineResponse | null>;
   saveEmailNotifications(payload: Record<string, unknown>): Promise<EngineResponse | null>;

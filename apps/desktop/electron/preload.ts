@@ -33,6 +33,8 @@ const api = {
   paperControl: (path: string, body: Record<string, unknown>) =>
     ipcRenderer.invoke("paper:control", { path, body }),
   getPaperStatus: () => ipcRenderer.invoke("paper:status"),
+  getPaperTrades: (accountKind: string) =>
+    ipcRenderer.invoke("paper:trades", { accountKind }),
   getCandles: (productId: string, timeframe: string) =>
     ipcRenderer.invoke("candles:get", { productId, timeframe }),
   getEmailNotifications: () => ipcRenderer.invoke("notifications:get-email"),

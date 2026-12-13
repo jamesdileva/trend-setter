@@ -446,6 +446,7 @@ class PaperTradingEngine:
                 base_size=self._position_size(),
                 price=candle.close,
                 order_kind="market",
+                account_kind=self.account_kind,
             )
             if not exit_gate.allowed:
                 self.intents.intents().mark(
@@ -770,6 +771,7 @@ class PaperTradingEngine:
             config_hash=self.config.config_hash(),
             base_size=sized.base_size,
             price=price,
+            account_kind=self.account_kind,
         )
         self._pending_intent_id = intent.client_order_id
         position = self.positions.get(self.product_id, self.account_kind)

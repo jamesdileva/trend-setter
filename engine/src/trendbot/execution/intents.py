@@ -44,6 +44,7 @@ class IntentService:
         base_size: Decimal,
         price: Decimal,
         order_kind: str = "limit",
+        account_kind: str = "paper",
     ) -> tuple[OrderIntent, bool]:
         """Fetch or create the intent for one signal bucket.
 
@@ -61,6 +62,7 @@ class IntentService:
             order_kind=order_kind,
             base_size=base_size,
             limit_price=price,
+            account_kind=account_kind,
         )
         assert row is not None  # just checked for existence
         return row, True

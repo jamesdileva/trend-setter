@@ -9,6 +9,25 @@ interface PaperPosition {
   average_entry_price: string | null;
 }
 
+interface PaperTrade {
+  product_id: string;
+  entry_time: string;
+  entry_price: string;
+  exit_time: string;
+  exit_price: string;
+  size: string;
+  realized_pnl: string;
+  return_pct: string;
+}
+
+interface PaperTradeHistory {
+  account_kind?: string;
+  trade_count?: number;
+  realized_pnl_total?: string;
+  trades?: PaperTrade[];
+  open_lots?: unknown[];
+}
+
 interface PaperStatus {
   warning: string;
   account_kind: string;
@@ -35,6 +54,7 @@ const MODE_LABELS: Record<string, string> = {
 export function PaperCard() {
   const api = getDesktopApi();
   const [status, setStatus] = useState<PaperStatus | null>(null);
+  const [histories, setHistories] = useState<Record<string, PaperTradeHistory | null>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -50,6 +70,19 @@ export function PaperCard() {
         }
       })
       .catch(() => undefined);
+    for (const kind of ["paper", "donchian"] as const) {
+      void api
+        .getPaperTrades(kind)
+        .then((response) => {
+          if (response && typeof response.body === "object" && response.body !== null) {
+            setHistories((prev) => ({
+              ...prev,
+              [kind]: response.body as PaperTradeHistory,
+            }));
+          }
+        })
+        .catch(() => undefined);
+    }
   }, [api]);
 
   useEffect(() => {
@@ -115,6 +148,8 @@ export function PaperCard() {
         <MetricRow label="Session start" value={status?.session_started_at ?? "—"} />
       </div>
 
+      <TradeHistory title="EMA trade history" history={histories.paper} />
+
       {emergency && (
         <p className="error" role="alert">
           EMERGENCY STOP is active. Re-arm to resume.
@@ -168,6 +203,7 @@ export function PaperCard() {
               }`}
             />
           ))}
+          <TradeHistory title="Donchian trade history" history={histories.donchian} />
           <div className="controls">
             <button
               type="button"
@@ -182,6 +218,47 @@ export function PaperCard() {
         </div>
       )}
     </section>
+  );
+}
+
+function TradeHistory({
+  title,
+  history,
+}: {
+  title: string;
+  history: PaperTradeHistory | null | undefined;
+}) {
+  const trades = history?.trades ?? [];
+  return (
+    <div className="decision">
+      <p className="meta">
+        <b>{title}</b>
+        {history?.realized_pnl_total !== undefined && (
+          <>
+            {" "}· realized total: <b>{history.realized_pnl_total}</b> (
+            {history.trade_count ?? 0} completed trades)
+          </>
+        )}
+      </p>
+      {trades.length === 0 ? (
+        <p className="meta">No completed trades yet.</p>
+      ) : (
+        trades.slice(0, 10).map((trade, index) => {
+          const pnl = Number(trade.realized_pnl);
+          return (
+            <p className="meta" key={`${trade.entry_time}-${trade.exit_time}-${index}`}>
+              {trade.product_id}: {trade.entry_price} → {trade.exit_price} · size{" "}
+              {trade.size} · PnL{" "}
+              <b className={pnl >= 0 ? "state-running" : "state-crashed"}>
+                {trade.realized_pnl}
+              </b>{" "}
+              ({trade.return_pct}%) · {trade.entry_time.slice(0, 10)} →{" "}
+              {trade.exit_time.slice(0, 10)}
+            </p>
+          );
+        })
+      )}
+    </div>
   );
 }
 

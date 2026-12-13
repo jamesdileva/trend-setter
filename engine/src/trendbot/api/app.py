@@ -52,6 +52,7 @@ from trendbot.application.coinbase_connection import (
     default_client_factory,
 )
 from trendbot.application.live_trading import LiveArmingController
+from trendbot.application.paper_trades import build_trade_history
 from trendbot.application.state import EngineRuntime, EngineState
 from trendbot.application.strategy_compare import compare_strategies
 from trendbot.application.strategy_engine import (
@@ -431,6 +432,27 @@ def create_app(
             # last processed candle) from the PaperLoopRunner's shared status.
             response.update(paper_loop_status_provider())
         return response
+
+    @app.get("/paper/trades", dependencies=[Depends(require_local_token)])
+    def paper_trades(
+        account_kind: str = "paper",
+        product_id: str | None = None,
+        limit: int = 100,
+    ) -> JSONResponse:
+        """FIFO round trips + open lots for one paper account (Sprint 28)."""
+        try:
+            result = build_trade_history(
+                database,
+                account_kind=account_kind,
+                product_id=product_id,
+                limit=max(1, min(limit, 500)),
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "invalid_config", "message": str(exc)},
+            )
+        return JSONResponse(status_code=200, content=result)
 
     @app.get("/market-data/status", dependencies=[Depends(require_local_token)])
     def market_data_status() -> dict[str, object]:

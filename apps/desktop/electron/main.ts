@@ -126,6 +126,10 @@ if (!gotLock) {
       supervisor?.engineRequest(payload.path, "POST", payload.body),
     );
     ipcMain.handle("paper:status", () => supervisor?.engineRequest("/paper/status"));
+    ipcMain.handle("paper:trades", (_event, payload?: { accountKind?: string }) => {
+      const kind = payload?.accountKind === "donchian" ? "donchian" : "paper";
+      return supervisor?.engineRequest(`/paper/trades?account_kind=${kind}`);
+    });
     ipcMain.handle("candles:get", (_event, payload: { productId?: string; timeframe: string }) => {
       const productId = payload.productId === "ETH-USD" ? "ETH-USD" : "BTC-USD";
       return supervisor?.engineRequest(

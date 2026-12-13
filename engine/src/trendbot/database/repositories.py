@@ -228,6 +228,14 @@ class FillRepository:
             result = cast("CursorResult[Any]", session.execute(statement))
             return int(result.rowcount or 0) == 1
 
+    def list_ordered(self, product_id: str | None = None) -> list[FillRecord]:
+        """All fills chronologically (Sprint 28 trade-history pairing)."""
+        with self._db.session() as session:
+            stmt = select(FillRecord).order_by(FillRecord.trade_time, FillRecord.id)
+            if product_id is not None:
+                stmt = stmt.where(FillRecord.product_id == product_id)
+            return list(session.scalars(stmt))
+
 
 class EngineEventRepository:
     """Append-only lifecycle/health events with optional idempotency."""
@@ -552,6 +560,7 @@ class OrderIntentRepository:
         base_size: Decimal | None = None,
         quote_size: Decimal | None = None,
         limit_price: Decimal | None = None,
+        account_kind: str = "paper",
     ) -> OrderIntent | None:
         """Persist one intent; returns None when the id already exists."""
         with self._db.session() as session:
@@ -569,6 +578,7 @@ class OrderIntentRepository:
                 quote_size=quote_size,
                 limit_price=limit_price,
                 state="created",
+                account_kind=account_kind,
             )
             session.add(row)
             session.flush()
@@ -654,6 +664,15 @@ class ExchangeOrderRepository:
                     ExchangeOrder.client_order_id == client_order_id
                 )
             )
+
+    def by_exchange_id(self, exchange_order_id: str) -> ExchangeOrder | None:
+        """Fetch one mapped exchange order (Sprint 28 attribution chain)."""
+        with self._db.session() as session:
+            return session.scalars(
+                select(ExchangeOrder).where(
+                    ExchangeOrder.exchange_order_id == exchange_order_id
+                )
+            ).first()
 
 
 class PositionRepository:
