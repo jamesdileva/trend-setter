@@ -61,6 +61,9 @@ class BacktestRunRequest(BaseModel):
     position_size_quote: float = Field(default=500.0, gt=0)
     fee_bps: float = Field(default=100.0, ge=0, description="Placeholder per-side fee")
     slippage_bps: float = Field(default=10.0, ge=0, description="Placeholder per-side slippage")
+    fill_model: str = Field(default="market", description="market | limit_touch (Sprint 20)")
+    maker_fee_bps: float = Field(default=50.0, ge=0, description="Placeholder maker per-side fee")
+    limit_expiry_candles: int = Field(default=3, ge=1, le=60)
     in_sample_fraction: float = Field(default=0.7, gt=0, lt=1)
 
 

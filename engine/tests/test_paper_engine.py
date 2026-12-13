@@ -429,6 +429,76 @@ class TestAuditSprint17:
         assert "cooldown" in engine.status.details["last_risk_rejection"].lower()
 
 
+class TestMakerEntries:
+    """Sprint 20: resting limit entries fill only on trade-through at the
+    limit price with the maker fee; exact touches rest until expiry."""
+
+    @staticmethod
+    def make_limit_engine(db, adapter, *, expiry=3):
+        return PaperTradingEngine(
+            db,
+            adapter,
+            config=EmaRsiConfig(
+                product_id="BTC-USD", timeframe="1h", rsi_entry_ceiling=97.0
+            ),
+            assumptions=FeeAssumptions(
+                fee_bps=100.0,
+                slippage_bps=0.0,
+                fill_model="limit_touch",
+                maker_fee_bps=50.0,
+                limit_expiry_candles=expiry,
+            ),
+            starting_quote=Decimal("1000"),
+            position_size_quote=Decimal("500"),
+            poll_seconds=0.0,
+        )
+
+    def test_limit_fills_on_trade_through_with_maker_fee(self, db, adapter):
+        engine = self.make_limit_engine(db, adapter)
+        step(db, engine, 50, now=START + timedelta(hours=50))
+        step(db, engine, 51, now=START + timedelta(hours=51))  # limit rests @200
+        assert engine._pending_limit_price == Decimal("200")
+        through = Candle(
+            product_id="BTC-USD",
+            granularity="ONE_HOUR",
+            start_time=START + 51 * HOURLY,
+            open=Decimal(205),
+            high=Decimal(206),
+            low=Decimal(199),
+            close=Decimal(205),
+            volume=Decimal(1),
+        )
+        engine._process_candle(through, START + 52 * HOURLY)
+        position = PositionRepository(db).get("BTC-USD")
+        assert position is not None and position.size == Decimal("2.5")
+        # 1000 - 500 notional - 0.5% maker fee (2.5)
+        assert PaperAccount(db).cash() == Decimal("497.5")
+        assert engine._pending_limit_price is None
+
+    def test_exact_touch_rests_then_expires(self, db, adapter):
+        engine = self.make_limit_engine(db, adapter, expiry=1)
+        step(db, engine, 50, now=START + timedelta(hours=50))
+        step(db, engine, 51, now=START + timedelta(hours=51))
+        touch = Candle(
+            product_id="BTC-USD",
+            granularity="ONE_HOUR",
+            start_time=START + 51 * HOURLY,
+            open=Decimal(201),
+            high=Decimal(202),
+            low=Decimal(200),  # exactly the limit: touch, not through
+            close=Decimal(201),
+            volume=Decimal(1),
+        )
+        engine._process_candle(touch, START + 52 * HOURLY)
+        position = PositionRepository(db).get("BTC-USD")
+        assert position is None or (position.size or Decimal(0)) == 0
+        assert PaperAccount(db).cash() == Decimal("1000")
+        assert "expired" in engine.status.details["last_fill_abort"]
+        # The same candle's decision (recent-cross window still open)
+        # rests a fresh limit at the new close — expired, then replaced.
+        assert engine._pending_limit_price == Decimal("201")
+
+
 class TestSprint19PercentSizing:
     def test_entry_size_scales_with_equity(self, db, adapter):
         # $400 cash ⇒ 50% of equity = $200 notional ⇒ 1.0 unit at 200,

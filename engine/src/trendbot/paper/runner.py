@@ -25,6 +25,7 @@ from collections.abc import Callable
 from datetime import datetime
 
 from trendbot.application.strategy_engine import StrategyEngine
+from trendbot.backtesting.assumptions import FILL_MODEL_LIMIT_TOUCH, FeeAssumptions
 from trendbot.database.session import Database
 from trendbot.exchange.fake import FakeExchangeAdapter
 from trendbot.market_data.granularity import granularity_for_timeframe
@@ -45,6 +46,7 @@ class PaperLoopRunner:
         products: tuple[str, ...] = ("BTC-USD", "ETH-USD"),
         poll_seconds: float = 2.0,
         now_provider: Callable[[], datetime] | None = None,
+        assumptions: FeeAssumptions | None = None,
     ) -> None:
         self._database = database
         self._strategy_engine = StrategyEngine(database)
@@ -55,6 +57,12 @@ class PaperLoopRunner:
         # Injectable clock for tests; production uses the real UTC clock via
         # engine.process_once()'s own default.
         self._now_provider = now_provider
+        # Sprint 20: production paper entries rest as maker limits
+        # (adopted on walk-forward evidence); tests may pass market
+        # assumptions explicitly.
+        self._assumptions = assumptions or FeeAssumptions(
+            fill_model=FILL_MODEL_LIMIT_TOUCH
+        )
         self.status = status or PaperStatus()
         self._engine: PaperTradingEngine | None = None
         self._stop_requested = False
@@ -129,6 +137,7 @@ class PaperLoopRunner:
                 product_id=config.product_id,
                 timeframe=config.timeframe,
                 config=config,
+                assumptions=self._assumptions,
                 status=self.status,
                 notifier=self._notifier,
                 signal_recorder=self._strategy_engine.record_decision,

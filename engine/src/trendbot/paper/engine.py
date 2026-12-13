@@ -23,7 +23,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from trendbot.application.trading_controls import TradingController, TradingMode
-from trendbot.backtesting.assumptions import FeeAssumptions
+from trendbot.backtesting.assumptions import FILL_MODEL_LIMIT_TOUCH, FeeAssumptions
 from trendbot.database.repositories import CandleRepository, PositionRepository
 from trendbot.database.session import Database
 from trendbot.exchange.fake import FakeExchangeAdapter
@@ -158,6 +158,10 @@ class PaperTradingEngine:
         self._pending: SignalType | None = None
         self._pending_intent_id: str | None = None
         self._pending_base: Decimal = Decimal(0)
+        # Sprint 20 resting limit entry (limit_touch model): price being
+        # worked and candles waited so far. None = no resting limit.
+        self._pending_limit_price: Decimal | None = None
+        self._pending_age = 0
         self._stop_requested = False
 
     # -- lifecycle ---------------------------------------------------
@@ -195,8 +199,7 @@ class PaperTradingEngine:
                 self.intents.intents().mark(intent.client_order_id, "canceled")
             except Exception:  # noqa: BLE001 - best effort recovery
                 pass
-        self._pending = None
-        self._pending_intent_id = None
+        self._clear_pending()
 
     # -- processing --------------------------------------------------
 
@@ -322,14 +325,25 @@ class PaperTradingEngine:
         if len(self._window) > warmup:
             self._window = self._window[-warmup:]
 
-        # 1) execute pending orders at this candle's open (next-open model,
-        #    consistent with the backtester's fee/slippage assumptions).
+        # 1) execute pending orders. Market model: fill at this candle's
+        #    open. Limit model (Sprint 20): a resting limit entry fills
+        #    only when this candle trades through its price, else it rests
+        #    (or expires) — see _process_pending_limit.
         if self._pending == SignalType.BUY and self._position_size() == 0:
-            action = self._fill_entry(candle, moment)
+            if self._pending_limit_price is not None:
+                action = self._process_pending_limit(candle, moment)
+            else:
+                action = self._fill_entry(candle, moment)
+                self._pending = None
+                self._pending_intent_id = None
         elif self._pending == SignalType.SELL and self._position_size() > 0:
             action = self._fill_exit(candle, moment)
-        self._pending = None
-        self._pending_intent_id = None
+            self._pending = None
+            self._pending_intent_id = None
+        elif self._pending is not None and self._pending_limit_price is None:
+            # Stale pending that no longer applies (e.g. position state
+            # changed underneath it): drop it rather than carry it forever.
+            self._clear_pending()
 
         # 2) paper equity snapshot (mark to close).
         equity = self.account.cash() + self._position_size() * candle.close
@@ -350,16 +364,42 @@ class PaperTradingEngine:
                 self.status.details["last_signal_record_error"] = "could not record the decision"
 
 
-        # 4) act on the decision (fills happen at the NEXT open).
+        # 4) act on the decision. Market model: fills at the NEXT open.
+        #    Limit model: entries rest as limits (Sprint 20); a resting
+        #    limit ignores further BUY signals and is canceled by an
+        #    opposite (SELL) signal while flat.
         if decision.signal == SignalType.BUY and self._position_size() == 0:
             action = action or ""
-            if self.controller.entries_allowed():
+            if self._pending_limit_price is not None:
+                pass  # still resting — step 1 already reported it
+            elif self.controller.entries_allowed():
                 gated = self._risk_gate_entry(candle, decision, moment)
                 if gated:
                     self._pending = SignalType.BUY
-                    action = f"buy pending at {candle.start_time.strftime('%H:%M')}+1 open"
+                    if self._limit_model:
+                        self._pending_limit_price = candle.close
+                        self._pending_age = 0
+                        action = (
+                            f"buy limit resting at {candle.close} "
+                            f"(fills on trade-through within "
+                            f"{self.assumptions.limit_expiry_candles} candles)"
+                        )
+                    else:
+                        action = f"buy pending at {candle.start_time.strftime('%H:%M')}+1 open"
             elif not action:
                 action = "entry suppressed (entries paused)"
+        elif (
+            decision.signal == SignalType.SELL
+            and self._position_size() == 0
+            and self._pending_limit_price is not None
+        ):
+            assert self._pending_intent_id is not None
+            reason = "canceled by opposite (sell) signal while resting"
+            self.intents.intents().mark(
+                self._pending_intent_id, "rejected", risk_reason=reason
+            )
+            self._clear_pending()
+            action = f"buy limit canceled: {reason}"
         elif decision.signal == SignalType.SELL and self._position_size() > 0:
             # Protective management continues while entries are paused.
             # Exits are gated only by the kill switch (not entry caps).
@@ -403,6 +443,91 @@ class PaperTradingEngine:
             self._pending_base = self._position_size()
             action = f"sell pending at {candle.start_time.strftime('%H:%M')}+1 open"
         return action
+
+    def _process_pending_limit(self, candle: Candle, moment: datetime) -> str:
+        """Advance a resting limit entry by one candle (Sprint 20).
+
+        Fills at the limit price only when this candle trades through it
+        (``low < limit``); exact touches rest. Expires (durable
+        ``rejected``) once the expiry candle passes unfilled.
+        """
+        assert self._pending_limit_price is not None
+        assert self._pending_intent_id is not None
+        limit_price = self._pending_limit_price
+        intent_id = self._pending_intent_id
+        self._pending_age += 1
+        if candle.low < limit_price:
+            return self._fill_entry_limit(candle, moment)
+        if self._pending_age >= self.assumptions.limit_expiry_candles:
+            reason = (
+                f"limit entry at {limit_price} expired unfilled after "
+                f"{self._pending_age} candle(s)"
+            )
+            self.intents.intents().mark(intent_id, "rejected", risk_reason=reason)
+            self.status.details["last_fill_abort"] = reason
+            self._consecutive_rejections += 1
+            self._clear_pending()
+            return f"entry limit expired unfilled at {limit_price}"
+        return (
+            f"buy limit resting at {limit_price} "
+            f"({self._pending_age}/{self.assumptions.limit_expiry_candles} candles)"
+        )
+
+    def _fill_entry_limit(self, candle: Candle, moment: datetime) -> str:
+        """Fill a traded-through resting limit at its price, maker fee.
+
+        Re-validates controls and affordability at fill time, mirroring
+        the market entry path (audit P-3).
+        """
+        intent_id = self._pending_intent_id
+        limit_price = self._pending_limit_price
+        assert intent_id is not None and limit_price is not None
+        maker_rate = self.assumptions.maker_fee_rate
+        notional = self._pending_base * limit_price
+        fee_estimate = notional * maker_rate
+        abort_reason: str | None = None
+        if self.controller.kill_switch_active():
+            abort_reason = "the kill switch was engaged before the resting limit filled"
+        elif not self.controller.entries_allowed():
+            abort_reason = "entries were paused before the resting limit filled"
+        elif notional + fee_estimate > self.account.cash():
+            abort_reason = (
+                f"cash ({self.account.cash()}) no longer covers the entry plus "
+                f"its fee ({notional + fee_estimate}) at the limit price"
+            )
+        if abort_reason is not None:
+            self.intents.intents().mark(intent_id, "rejected", risk_reason=abort_reason)
+            self.status.details["last_fill_abort"] = abort_reason
+            self._consecutive_rejections += 1
+            self._clear_pending()
+            return f"entry aborted: {abort_reason}"
+        result = self._adapter.create_order(
+            self._request(intent_id, candle, limit_price, self._pending_base)
+        )
+        assert result.accepted and result.exchange_order_id is not None
+        self.intents.exchange_orders().record(
+            client_order_id=intent_id,
+            exchange_order_id=result.exchange_order_id,
+            product_id=self.product_id,
+            side="buy",
+            status="OPEN",
+        )
+        self.intents.intents().mark(intent_id, SUBMITTING)
+        self.intents.intents().mark(intent_id, ACKNOWLEDGED)
+        self.intents.intents().mark(intent_id, OPEN)
+        fill = self._adapter.simulate_fill(
+            intent_id, price=limit_price, fee_rate=maker_rate
+        )
+        assert fill is not None
+        apply_fill_idempotent(self._db, fill)
+        self.intents.intents().mark(intent_id, FILLED)
+        self.account.apply_entry(notional, fill.commission, now=candle.start_time)
+        self._consecutive_rejections = 0
+        self._notify_fill(
+            side="buy", size=self._pending_base, fill_price=limit_price, fee=fill.commission
+        )
+        self._clear_pending()
+        return f"entry filled at limit {limit_price} (maker fee)"
 
     def _fill_entry(self, candle: Candle, moment: datetime) -> str:
         intent_id = self._pending_intent_id
@@ -543,6 +668,17 @@ class PaperTradingEngine:
         """True after too many consecutive rejections/aborts (audit L-1)."""
         return self._consecutive_rejections >= COOLDOWN_REJECTION_THRESHOLD
 
+    @property
+    def _limit_model(self) -> bool:
+        """True when entries rest as maker limit orders (Sprint 20)."""
+        return self.assumptions.fill_model == FILL_MODEL_LIMIT_TOUCH
+
+    def _clear_pending(self) -> None:
+        self._pending = None
+        self._pending_intent_id = None
+        self._pending_limit_price = None
+        self._pending_age = 0
+
     def _risk_gate_entry(
         self, candle: Candle, decision: object, moment: datetime
     ) -> bool:
@@ -559,7 +695,13 @@ class PaperTradingEngine:
             ((p.size or Decimal(0)) * price for p in self.positions.open_positions()),
             start=Decimal(0),
         )
-        fee_rate = self.assumptions.fee_rate
+        # Sprint 20: resting-limit entries will pay the maker rate, so
+        # affordability/fee estimates use it; market entries unchanged.
+        fee_rate = (
+            self.assumptions.maker_fee_rate
+            if self._limit_model
+            else self.assumptions.fee_rate
+        )
         affordable = cash / (Decimal(1) + fee_rate) if cash > 0 else Decimal(0)
         equity = cash + exposure_now
         desired = equity * self.position_fraction if equity > 0 else Decimal(0)

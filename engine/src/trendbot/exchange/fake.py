@@ -231,12 +231,15 @@ class FakeExchangeAdapter(ExchangeAdapter):
         size: Decimal | None = None,
         *,
         when: datetime | None = None,
+        fee_rate: Decimal | None = None,
     ) -> Fill | None:
         """Record a fill for an existing simulated order (partial or full).
 
         With ``size`` given the order becomes PARTIALLY_FILLED (unless the
         cumulative size reaches the ordered size); without it the order
-        fills completely.
+        fills completely. ``fee_rate`` overrides the adapter commission
+        rate for this fill (Sprint 20 maker entries charge the maker rate
+        while market exits charge the taker rate on the same adapter).
         """
         snapshot = self._orders_by_client_id.get(client_order_id)
         if snapshot is None:
@@ -250,7 +253,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
             side=OrderSide(snapshot.side),
             price=price,
             size=fill_size,
-            commission=price * fill_size * self.fee_rate,
+            commission=price * fill_size * (fee_rate if fee_rate is not None else self.fee_rate),
             trade_time=when or datetime.now(UTC),
         )
         self._fills.append(fill)

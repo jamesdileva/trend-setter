@@ -260,6 +260,71 @@ class TestDailyTimeframe:
         assert result.metrics.trade_count == 1
 
 
+class TestLimitTouchModel:
+    """Sprint 20: resting limit entries fill only on traded-through
+    candles at the limit price with the maker fee; expiry is counted."""
+
+    @staticmethod
+    def run_limit(actions, opens_closes, *, expiry=3):
+        candles = candles_from(opens_closes)
+        runner = BacktestEngine(
+            strategy=ScriptedStrategy(
+                actions, candle_times=[c.start_time for c in candles]
+            ),
+            assumptions=FeeAssumptions(
+                fee_bps=100.0,
+                slippage_bps=0.0,
+                fill_model="limit_touch",
+                maker_fee_bps=50.0,
+                limit_expiry_candles=expiry,
+            ),
+            initial_quote=Decimal("1000"),
+            position_size_quote=Decimal("500"),
+        )
+        return runner.run(
+            candles, EmaRsiConfig(product_id="BTC-USD", timeframe="1h")
+        )
+
+    def test_traded_through_fills_at_limit_with_maker_fee(self):
+        # BUY at idx0 (close 100 → limit 100); candle 1 low 99 trades
+        # through → fill at 100, maker fee 0.5% of 500 = 2.5.
+        # SELL at idx1 fills market at idx2 open 100, taker fee 1% of 500 = 5.
+        result = self.run_limit(
+            {0: "buy", 1: "sell"}, [(100, 100), (105, 100), (100, 100)]
+        )
+        assert result.metrics.trade_count == 1
+        trade = result.trades[0]
+        assert trade.entry_price == Decimal("100")
+        assert trade.exit_price == Decimal("100")
+        assert trade.fee_entry == Decimal("2.5")
+        assert trade.fee_exit == Decimal("5")
+        assert result.metrics.maker_fills == 1
+        assert result.metrics.limit_expiries == 0
+
+    def test_exact_touch_does_not_fill_and_expires(self):
+        # Candle 1 low is exactly 100 (the limit): touch ≠ through, and
+        # expiry=1 cancels it after that candle.
+        result = self.run_limit({0: "buy"}, [(100, 100), (101, 101)], expiry=1)
+        assert result.metrics.trade_count == 0
+        assert result.metrics.maker_fills == 0
+        assert result.metrics.limit_expiries == 1
+
+    def test_through_after_expiry_does_not_fill(self):
+        # Expiry 1: candle 1 only touches (low 100); candle 2 trades
+        # through (low 99) but the order is already gone.
+        result = self.run_limit(
+            {0: "buy"}, [(100, 100), (101, 101), (99, 99)], expiry=1
+        )
+        assert result.metrics.trade_count == 0
+        assert result.metrics.limit_expiries == 1
+
+    def test_invalid_fill_model_rejected(self):
+        with pytest.raises(ValueError, match="fill model"):
+            FeeAssumptions(fill_model="iceberg")
+        with pytest.raises(ValueError, match="expiry"):
+            FeeAssumptions(limit_expiry_candles=0)
+
+
 class TestLookAhead:
     def test_decisions_before_a_future_candle_never_change(self):
         extra = Candle(

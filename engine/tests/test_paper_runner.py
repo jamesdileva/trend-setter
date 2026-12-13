@@ -11,6 +11,7 @@ from decimal import Decimal
 import pytest
 
 from trendbot.application.strategy_engine import StrategyEngine
+from trendbot.backtesting.assumptions import FeeAssumptions
 from trendbot.database import Database, upgrade_to_head
 from trendbot.database.repositories import (
     CandleRepository,
@@ -76,11 +77,14 @@ def make_runner(db, notifier=None, clock=None) -> PaperLoopRunner:
     # Injectable clock: the risk gate correctly rejects entries evaluated
     # against stale data, so `now` must track the newest candle (the step
     # helper advances it as candles complete).
+    # Existing loop tests pin the market-fill model explicitly; Sprint 20
+    # maker behavior has its own tests (production default is limit_touch).
     return PaperLoopRunner(
         db,
         notifier=notifier,
         products=("BTC-USD",),
         now_provider=(lambda: clock["now"]) if clock else None,
+        assumptions=FeeAssumptions(),
     )
 
 
@@ -296,6 +300,15 @@ class TestManualEvaluateWithHoles:
         decision = engine.evaluate("BTC-USD", "1h")
         assert decision.signal in (SignalType.BUY, SignalType.SELL, SignalType.HOLD)
         assert decision.reason_code != "insufficient_history"
+
+
+class TestMakerDefault:
+    def test_runner_defaults_to_limit_touch_entries(self, db):
+        # Sprint 20 adoption: production paper entries rest as maker
+        # limits unless a caller passes explicit market assumptions.
+        runner = PaperLoopRunner(db, products=("BTC-USD",))
+        assert runner._assumptions.fill_model == "limit_touch"
+        assert runner._assumptions.maker_fee_bps == 50.0
 
 
 class TestPaperTimeframes:

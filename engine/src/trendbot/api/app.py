@@ -563,6 +563,9 @@ def create_app(
                 assumptions=FeeAssumptions(
                     fee_bps=payload.fee_bps,
                     slippage_bps=payload.slippage_bps,
+                    fill_model=payload.fill_model,
+                    maker_fee_bps=payload.maker_fee_bps,
+                    limit_expiry_candles=payload.limit_expiry_candles,
                 ),
                 initial_quote=Decimal(str(payload.initial_quote)),
                 position_size_quote=Decimal(str(payload.position_size_quote)),

@@ -22,7 +22,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TypedDict
 
-from trendbot.backtesting.assumptions import FeeAssumptions
+from trendbot.backtesting.assumptions import FILL_MODEL_LIMIT_TOUCH, FeeAssumptions
 from trendbot.market_data.candles import Candle
 from trendbot.strategies.base import Strategy
 from trendbot.strategies.config import StrategyConfig
@@ -38,6 +38,14 @@ class _OpenEntry(TypedDict):
     price: Decimal
     notional: Decimal
     fee: Decimal
+
+
+class _RestingLimit(TypedDict):
+    """A resting limit entry awaiting a traded-through candle (Sprint 20)."""
+
+    price: Decimal
+    created: int
+    expiry: int
 
 
 @dataclass(frozen=True)
@@ -76,6 +84,10 @@ class BacktestMetrics:
     # zero size). Audit B-1: surfaced so a silently idled backtest is
     # visible instead of flattering a losing strategy.
     skipped_entries: int = 0
+    # Sprint 20 limit-touch model counters: entries filled as maker and
+    # resting limits that expired/were canceled unfilled.
+    maker_fills: int = 0
+    limit_expiries: int = 0
 
 
 @dataclass(frozen=True)
@@ -113,6 +125,8 @@ class BacktestResult:
             "total_fees_quote": str(metrics.total_fees_quote),
             "benchmark_return_pct": str(metrics.benchmark_return_pct),
             "skipped_entries": metrics.skipped_entries,
+            "maker_fills": metrics.maker_fills,
+            "limit_expiries": metrics.limit_expiries,
             "trades": [
                 {
                     "entry_time": trade.entry_time.isoformat(),
@@ -170,6 +184,11 @@ class BacktestEngine:
         equity_curve: list[tuple[datetime, Decimal]] = []
         candles_in_market = 0
         skipped_entries = 0
+        maker_fills = 0
+        limit_expiries = 0
+        # Sprint 20 resting limit entry (limit_touch model only).
+        resting_limit: _RestingLimit | None = None
+        limit_model = self.assumptions.fill_model == FILL_MODEL_LIMIT_TOUCH
         # Strategies declare a trailing warm-up window (audit S-2: 5x the
         # slowest period for the EMA baseline, so recursive indicators
         # are converged); the live paper loop decides on exactly this
@@ -180,32 +199,51 @@ class BacktestEngine:
         window_size = self.strategy.warmup_history(config)
 
         for index, candle in enumerate(candles):
-            if pending == SignalType.BUY and base_held == 0:
-                # Sprint 19 percent-of-equity sizing (flat here, so equity
-                # == cash): desired = cash x fraction, then shrink to what
-                # cash affords including the fee (notional + fee <= cash).
-                # The pre-Sprint-17 min(target, cash) form locked out all
-                # later entries once cash fell below the target (audit
-                # B-1). Impossible entries are counted, never dropped.
-                affordable = cash / (Decimal(1) + fee_rate) if cash > 0 else Decimal(0)
-                desired = cash * self._position_fraction if cash > 0 else Decimal(0)
-                notional = min(desired, affordable)
-                fee = notional * fee_rate
-                entered = False
-                if notional > 0 and cash >= notional + fee:
-                    fill = self.assumptions.entry_fill(candle.open)
-                    sized_base = self.assumptions.round_base_down(notional / fill)
-                    if sized_base > 0:
+            # Sprint 20 resting limit entry: fills at the limit price only
+            # when this candle trades *through* it (low < limit for buys);
+            # exact touches do not fill (conservative). Unfilled orders
+            # expire after limit_expiry_candles (the expiry candle itself
+            # is still fill-eligible) and are counted.
+            if resting_limit is not None and base_held == 0:
+                limit_price = resting_limit["price"]
+                if candle.low < limit_price:
+                    resting_limit = None
+                    sized = self._sized_entry(
+                        cash, limit_price, self.assumptions.maker_fee_rate
+                    )
+                    if sized is not None:
+                        sized_base, notional, fee = sized
                         base_held = sized_base
                         cash -= notional + fee
                         entry = {
                             "time": candle.start_time,
-                            "price": fill,
+                            "price": limit_price,
                             "notional": notional,
                             "fee": fee,
                         }
-                        entered = True
-                if not entered:
+                        maker_fills += 1
+                    else:
+                        skipped_entries += 1
+                elif index - resting_limit["created"] >= resting_limit["expiry"]:
+                    resting_limit = None
+                    limit_expiries += 1
+
+            if pending == SignalType.BUY and base_held == 0:
+                # Sprint 19 percent-of-equity sizing via _sized_entry
+                # (flat here, so equity == cash). Impossible entries are
+                # counted, never silently dropped (audit B-1).
+                fill = self.assumptions.entry_fill(candle.open)
+                sized = self._sized_entry(cash, fill, fee_rate)
+                if sized is not None:
+                    base_held, notional, fee = sized
+                    cash -= notional + fee
+                    entry = {
+                        "time": candle.start_time,
+                        "price": fill,
+                        "notional": notional,
+                        "fee": fee,
+                    }
+                else:
                     skipped_entries += 1
             elif pending == SignalType.SELL and base_held > 0:
                 # A held position always has an entry record (invariant above).
@@ -234,9 +272,25 @@ class BacktestEngine:
                         window, config, position=position or FLAT_POSITION
                     )
                     if decision.signal == SignalType.BUY and base_held == 0:
-                        pending = SignalType.BUY
-                    elif decision.signal == SignalType.SELL and base_held > 0:
-                        pending = SignalType.SELL
+                        if limit_model:
+                            # Rest one limit entry at this close; while it
+                            # rests, further BUY signals are ignored (one
+                            # working entry at a time).
+                            if resting_limit is None:
+                                resting_limit = {
+                                    "price": candle.close,
+                                    "created": index,
+                                    "expiry": self.assumptions.limit_expiry_candles,
+                                }
+                        else:
+                            pending = SignalType.BUY
+                    elif decision.signal == SignalType.SELL:
+                        if base_held > 0:
+                            pending = SignalType.SELL
+                        elif resting_limit is not None:
+                            # Opposite signal cancels the resting entry.
+                            resting_limit = None
+                            limit_expiries += 1
 
         if base_held > 0 and entry is not None:
             last = candles[-1]
@@ -253,11 +307,40 @@ class BacktestEngine:
             initial_quote=self.initial_quote,
             final_equity=equity_curve[-1][1],
             metrics=self._metrics(
-                candles, trades, equity_curve, candles_in_market, skipped_entries
+                candles,
+                trades,
+                equity_curve,
+                candles_in_market,
+                skipped_entries,
+                maker_fills,
+                limit_expiries,
             ),
             trades=trades,
             equity_curve=equity_curve,
         )
+
+    def _sized_entry(
+        self, cash: Decimal, fill_price: Decimal, rate: Decimal
+    ) -> tuple[Decimal, Decimal, Decimal] | None:
+        """Percent-of-equity entry size at ``fill_price``/``rate``, or None.
+
+        Desired = cash x fraction (flat at entry, so equity == cash),
+        shrunk to what cash affords including the fee at ``rate``
+        (notional + fee <= cash; audits B-1/B-2). Returns
+        (base_size, notional, fee); None when nothing affordable enters.
+        """
+        if cash <= 0 or fill_price <= 0:
+            return None
+        affordable = cash / (Decimal(1) + rate)
+        desired = cash * self._position_fraction
+        notional = min(desired, affordable)
+        fee = notional * rate
+        if notional <= 0 or cash < notional + fee:
+            return None
+        sized_base = self.assumptions.round_base_down(notional / fill_price)
+        if sized_base <= 0:
+            return None
+        return sized_base, notional, fee
 
     def _close_position(
         self,
@@ -298,6 +381,8 @@ class BacktestEngine:
         equity_curve: list[tuple[datetime, Decimal]],
         candles_in_market: int,
         skipped_entries: int = 0,
+        maker_fills: int = 0,
+        limit_expiries: int = 0,
     ) -> BacktestMetrics:
         final_equity = equity_curve[-1][1]
         fees_total = sum(
@@ -358,4 +443,6 @@ class BacktestEngine:
             start=candles[0].start_time,
             end=candles[-1].start_time,
             skipped_entries=skipped_entries,
+            maker_fills=maker_fills,
+            limit_expiries=limit_expiries,
         )
