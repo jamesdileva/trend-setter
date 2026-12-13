@@ -25,6 +25,28 @@ class TestAdapterContract:
     def test_fake_adapter_implements_the_full_contract(self):
         assert isinstance(FakeExchangeAdapter(), ExchangeAdapter)
 
+    def test_ids_are_unique_across_adapter_instances(self):
+        # Sprint 25 regression: deterministic per-instance IDs restarted
+        # every app session and collided in the shared fill ledger,
+        # silently deduping later fills (Dec 2026 phantom position).
+        def first_fill_ids(adapter: FakeExchangeAdapter) -> tuple[str, str]:
+            request = OrderRequest(
+                client_order_id="c-1",
+                product_id="BTC-USD",
+                side=OrderSide.BUY,
+                base_size=Decimal("0.001"),
+            )
+            result = adapter.create_order(request)
+            assert result.exchange_order_id is not None
+            fill = adapter.simulate_fill("c-1", price=Decimal("100"))
+            assert fill is not None
+            return result.exchange_order_id, fill.trade_id
+
+        first = first_fill_ids(FakeExchangeAdapter())
+        second = first_fill_ids(FakeExchangeAdapter())
+        assert first[0] != second[0]
+        assert first[1] != second[1]
+
     def test_unknown_product_error_is_plain_language(self, adapter: FakeExchangeAdapter):
         with pytest.raises(KeyError) as excinfo:
             adapter.get_product("SOL-USD")

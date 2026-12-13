@@ -499,6 +499,99 @@ class TestMakerEntries:
         assert engine._pending_limit_price == Decimal("201")
 
 
+class TestCrossRestartFillIdentity:
+    """Sprint 25 regression: a sell filled by a FRESH adapter (new app
+    session) must zero the position — previously its deterministic IDs
+    (fake-000001/trade-1) collided with the buy fill from the prior
+    session, the fill was deduped, yet cash was still credited."""
+
+    def test_sell_from_new_session_zeroes_position(self, db):
+        adapter1 = FakeExchangeAdapter()
+        engine1 = make_engine(db, adapter1)
+        step(db, engine1, 50, now=START + timedelta(hours=50))
+        step(db, engine1, 51, now=START + timedelta(hours=51))
+        step(db, engine1, 52, now=START + timedelta(hours=52))
+        assert engine1._position_size() == Decimal("2.5")
+        assert PaperAccount(db).cash() == Decimal("492.475")
+
+        # Restart: brand-new engine + fresh fake adapter, same database.
+        engine2 = make_engine(db, FakeExchangeAdapter())
+        engine2._window = TestExit.crafted_bearish_window()[:50]
+        engine2._last_processed = START + 49 * HOURLY
+        engine2._process_candle(
+            TestExit.crafted_bearish_window()[50], START + 50 * HOURLY
+        )
+        assert engine2._pending is not None and engine2._pending.value == "sell"
+        exit_candle = Candle(
+            product_id="BTC-USD",
+            granularity="ONE_HOUR",
+            start_time=START + 51 * HOURLY,
+            open=Decimal(48),
+            high=Decimal(49),
+            low=Decimal(47),
+            close=Decimal(48),
+            volume=Decimal(1),
+        )
+        engine2._process_candle(exit_candle, START + 51 * HOURLY)
+        assert engine2._position_size() == Decimal(0)
+        # 492.475 + proceeds 120 - 1% fee 1.2
+        assert PaperAccount(db).cash() == pytest.approx(
+            Decimal("611.275"), abs=Decimal("0.01")
+        )
+
+    def test_duplicate_fill_is_rejected_and_moves_no_cash(self, db, adapter):
+        from trendbot.exchange.types import OrderRequest
+        from trendbot.execution.state_machine import (
+            ACKNOWLEDGED,
+            OPEN,
+            RISK_APPROVED,
+            SUBMITTING,
+        )
+
+        engine = make_engine(db, adapter)
+
+        def open_intent(bucket: str) -> str:
+            intent, _ = engine.intents.get_or_create_entry(
+                product_id="BTC-USD",
+                side="buy",
+                bucket_key=bucket,
+                config_hash=engine.config.config_hash(),
+                base_size=Decimal("1"),
+                price=Decimal("100"),
+            )
+            created = adapter.create_order(
+                OrderRequest(
+                    client_order_id=intent.client_order_id,
+                    product_id="BTC-USD",
+                    side=OrderSide.BUY,
+                    base_size=Decimal("1"),
+                    limit_price=Decimal("100"),
+                )
+            )
+            assert created.exchange_order_id is not None
+            engine.intents.exchange_orders().record(
+                client_order_id=intent.client_order_id,
+                exchange_order_id=created.exchange_order_id,
+                product_id="BTC-USD",
+                side="buy",
+                status="OPEN",
+            )
+            for state in (RISK_APPROVED, SUBMITTING, ACKNOWLEDGED, OPEN):
+                engine.intents.intents().mark(intent.client_order_id, state)
+            return intent.client_order_id
+
+        first_id = open_intent("dup-first")
+        fill = adapter.simulate_fill(first_id, price=Decimal("100"))
+        assert fill is not None
+        assert engine._apply_fill_or_reject(first_id, fill) is True
+        # Replay the identical fill against a second intent: deduped, and
+        # the guard reports it instead of applying (callers move cash only
+        # on True — see _fill_entry/_fill_exit).
+        second_id = open_intent("dup-second")
+        assert engine._apply_fill_or_reject(second_id, fill) is False
+        assert "duplicate" in engine.status.details["last_fill_error"]
+
+
 class TestSprint19PercentSizing:
     def test_entry_size_scales_with_equity(self, db, adapter):
         # $400 cash ⇒ 50% of equity = $200 notional ⇒ 1.0 unit at 200,

@@ -22,6 +22,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from uuid import uuid4
 
 from trendbot.exchange.base import ExchangeAdapter, UnknownOutcomeError
 from trendbot.exchange.types import (
@@ -97,7 +98,6 @@ class FakeExchangeAdapter(ExchangeAdapter):
         self._fills: list[Fill] = []
         self._unknown_outcome_ids: set[str] = set()
         self._order_sizes: dict[str, Decimal] = {}
-        self._counter = 0
         self.create_calls = 0
 
     # -- market data -------------------------------------------------
@@ -170,9 +170,12 @@ class FakeExchangeAdapter(ExchangeAdapter):
                 exchange_order_id=existing.exchange_order_id,
                 accepted=True,
             )
-        self._counter += 1
+        # Sprint 25: IDs must be unique across adapter instances/sessions.
+        # Deterministic counters restarted every launch, colliding with
+        # fills already in the shared ledger (fake-000001:trade-1) and
+        # silently deduping later fills. UUIDs cannot collide that way.
         snapshot = OrderSnapshot(
-            exchange_order_id=f"fake-{self._counter:06d}",
+            exchange_order_id=f"fake-{uuid4().hex[:12]}",
             client_order_id=request.client_order_id,
             product_id=request.product_id,
             side=request.side,
@@ -248,7 +251,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
         fill_size = size if size is not None else ordered - snapshot.filled_size
         fill = Fill(
             exchange_order_id=snapshot.exchange_order_id,
-            trade_id=f"trade-{len(self._fills) + 1}",
+            trade_id=f"trade-{uuid4().hex[:12]}",
             product_id=snapshot.product_id,
             side=OrderSide(snapshot.side),
             price=price,

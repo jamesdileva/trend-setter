@@ -27,7 +27,7 @@ from trendbot.backtesting.assumptions import FILL_MODEL_LIMIT_TOUCH, FeeAssumpti
 from trendbot.database.repositories import CandleRepository, PositionRepository
 from trendbot.database.session import Database
 from trendbot.exchange.fake import FakeExchangeAdapter
-from trendbot.exchange.types import OrderRequest, OrderSide
+from trendbot.exchange.types import Fill, OrderRequest, OrderSide
 from trendbot.execution.fills import apply_fill_idempotent
 from trendbot.execution.intents import IntentService
 from trendbot.execution.state_machine import ACKNOWLEDGED, FILLED, OPEN, SUBMITTING
@@ -444,6 +444,27 @@ class PaperTradingEngine:
             action = f"sell pending at {candle.start_time.strftime('%H:%M')}+1 open"
         return action
 
+    def _apply_fill_or_reject(self, intent_id: str, fill: Fill) -> bool:
+        """Apply a fill idempotently; on duplicate, move no cash (Sprint 25).
+
+        The Dec 2026 ledger bug: a fill whose identity collided with a
+        prior session's was deduped (correctly), yet cash still moved,
+        double-counting equity. Cash must only move when the fill applied.
+        """
+        if apply_fill_idempotent(self._db, fill):
+            self.intents.intents().mark(intent_id, FILLED)
+            return True
+        self.status.details["last_fill_error"] = (
+            "duplicate fill ignored: fill identity already recorded; no cash moved"
+        )
+        self._consecutive_rejections += 1
+        try:
+            self.intents.intents().mark(intent_id, "cancel_pending")
+            self.intents.intents().mark(intent_id, "canceled")
+        except Exception:  # noqa: BLE001 - best effort; ledger integrity already held
+            pass
+        return False
+
     def _process_pending_limit(self, candle: Candle, moment: datetime) -> str:
         """Advance a resting limit entry by one candle (Sprint 20).
 
@@ -519,8 +540,9 @@ class PaperTradingEngine:
             intent_id, price=limit_price, fee_rate=maker_rate
         )
         assert fill is not None
-        apply_fill_idempotent(self._db, fill)
-        self.intents.intents().mark(intent_id, FILLED)
+        if not self._apply_fill_or_reject(intent_id, fill):
+            self._clear_pending()
+            return "entry fill ignored as duplicate (no cash moved)"
         self.account.apply_entry(notional, fill.commission, now=candle.start_time)
         self._consecutive_rejections = 0
         self._notify_fill(
@@ -571,8 +593,8 @@ class PaperTradingEngine:
         self.intents.intents().mark(intent_id, OPEN)
         fill = self._adapter.simulate_fill(intent_id, price=fill_price)
         assert fill is not None
-        apply_fill_idempotent(self._db, fill)
-        self.intents.intents().mark(intent_id, FILLED)
+        if not self._apply_fill_or_reject(intent_id, fill):
+            return "entry fill ignored as duplicate (no cash moved)"
         notional = self._pending_base * fill_price
         self.account.apply_entry(notional, fill.commission, now=candle.start_time)
         self._consecutive_rejections = 0
@@ -611,8 +633,8 @@ class PaperTradingEngine:
         assert fill is not None
         # Capture the size BEFORE applying: the fill zeroes the position.
         exit_size = fill.size
-        apply_fill_idempotent(self._db, fill)
-        self.intents.intents().mark(intent_id, FILLED)
+        if not self._apply_fill_or_reject(intent_id, fill):
+            return "exit fill ignored as duplicate (no cash moved)"
         proceeds = exit_size * fill_price
         self.account.apply_exit(proceeds, fill.commission, now=candle.start_time)
         self._consecutive_rejections = 0
