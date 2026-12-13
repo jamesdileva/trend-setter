@@ -2,6 +2,12 @@ import { useCallback, useState } from "react";
 import type { EngineResponse } from "../types/electron";
 import { getDesktopApi } from "../services/desktopApi";
 
+interface EvidenceNote {
+  trade_count?: number;
+  level?: string;
+  message?: string;
+}
+
 interface BacktestSummary {
   run_id?: number;
   result?: {
@@ -12,12 +18,27 @@ interface BacktestSummary {
     win_rate_pct?: string | null;
     total_fees_quote?: string;
     benchmark_return_pct?: string;
+    benchmark_exposure_matched_pct?: string;
+    cagr_pct?: string | null;
+    sharpe_ratio?: string | null;
+    sortino_ratio?: string | null;
+    calmar_ratio?: string | null;
+    worst_trade_pct?: string | null;
+    best_trade_pct?: string | null;
   };
+  evidence?: EvidenceNote;
   out_of_sample?: {
     in_sample?: { net_return_pct?: string; trade_count?: number };
     out_of_sample?: { net_return_pct?: string; trade_count?: number };
+    evidence?: EvidenceNote;
   };
   message?: string;
+}
+
+function fmtRatio(value?: string | null): string | null {
+  if (value === undefined || value === null) return null;
+  const number = Number(value);
+  return Number.isNaN(number) ? null : number.toFixed(2);
 }
 
 function MetricRow({ label, value }: { label: string; value: string }) {
@@ -88,7 +109,34 @@ export function BacktestCard() {
           <MetricRow label="Trades" value={String(result.trade_count ?? 0)} />
           {result.win_rate_pct && <MetricRow label="Win rate" value={`${result.win_rate_pct}%`} />}
           <MetricRow label="Total fees" value={result.total_fees_quote ?? "?"} />
-          <MetricRow label="Buy-and-hold benchmark" value={`${result.benchmark_return_pct ?? "?"}%`} />
+          <MetricRow label="Buy-and-hold benchmark (100% invested)" value={`${result.benchmark_return_pct ?? "?"}%`} />
+          <MetricRow
+            label="Buy-and-hold at same risk (50% sizing)"
+            value={`${result.benchmark_exposure_matched_pct ?? "?"}%`}
+          />
+          {result.cagr_pct != null && (
+            <MetricRow label="CAGR (per year)" value={`${result.cagr_pct}%`} />
+          )}
+          {fmtRatio(result.sharpe_ratio) && (
+            <MetricRow label="Sharpe ratio" value={fmtRatio(result.sharpe_ratio) as string} />
+          )}
+          {fmtRatio(result.sortino_ratio) && (
+            <MetricRow label="Sortino ratio" value={fmtRatio(result.sortino_ratio) as string} />
+          )}
+          {fmtRatio(result.calmar_ratio) && (
+            <MetricRow label="Calmar ratio" value={fmtRatio(result.calmar_ratio) as string} />
+          )}
+          {result.worst_trade_pct != null && (
+            <MetricRow label="Worst trade" value={`${result.worst_trade_pct}%`} />
+          )}
+          {result.best_trade_pct != null && (
+            <MetricRow label="Best trade" value={`${result.best_trade_pct}%`} />
+          )}
+          {summary?.evidence?.message && (
+            <p className="meta">
+              <b>{summary.evidence.level}:</b> {summary.evidence.message}
+            </p>
+          )}
           {summary?.out_of_sample && (
             <>
               <MetricRow
@@ -99,6 +147,12 @@ export function BacktestCard() {
                 label="Out-of-sample net (validation period)"
                 value={`${summary.out_of_sample.out_of_sample?.net_return_pct ?? "?"}% (${summary.out_of_sample.out_of_sample?.trade_count ?? 0} trades)`}
               />
+              {summary.out_of_sample.evidence?.message && (
+                <p className="meta">
+                  <b>Out-of-sample — {summary.out_of_sample.evidence.level}:</b>{" "}
+                  {summary.out_of_sample.evidence.message}
+                </p>
+              )}
             </>
           )}
         </div>

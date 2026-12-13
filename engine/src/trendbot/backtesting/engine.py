@@ -24,6 +24,7 @@ from typing import TypedDict
 
 from trendbot.backtesting.assumptions import FILL_MODEL_LIMIT_TOUCH, FeeAssumptions
 from trendbot.market_data.candles import Candle
+from trendbot.market_data.granularity import granularity_for_timeframe, granularity_seconds
 from trendbot.strategies.base import Strategy
 from trendbot.strategies.config import StrategyConfig
 from trendbot.strategies.decisions import FLAT_POSITION, SignalType, StrategyPosition
@@ -88,6 +89,17 @@ class BacktestMetrics:
     # resting limits that expired/were canceled unfilled.
     maker_fills: int = 0
     limit_expiries: int = 0
+    # Sprint 23 honest metrics (audit E-2). Ratios are None when not
+    # computable (flat series, zero drawdown, no trades) — never faked.
+    cagr_pct: Decimal | None = None
+    sharpe_ratio: Decimal | None = None
+    sortino_ratio: Decimal | None = None
+    calmar_ratio: Decimal | None = None
+    # Fee-adjusted buy-and-hold at the strategy's sizing fraction —
+    # the same-risk comparator for benchmark_return_pct (100% invested).
+    benchmark_exposure_matched_pct: Decimal = Decimal(0)
+    worst_trade_pct: Decimal | None = None
+    best_trade_pct: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +139,23 @@ class BacktestResult:
             "skipped_entries": metrics.skipped_entries,
             "maker_fills": metrics.maker_fills,
             "limit_expiries": metrics.limit_expiries,
+            "cagr_pct": None if metrics.cagr_pct is None else str(metrics.cagr_pct),
+            "sharpe_ratio": (
+                None if metrics.sharpe_ratio is None else str(metrics.sharpe_ratio)
+            ),
+            "sortino_ratio": (
+                None if metrics.sortino_ratio is None else str(metrics.sortino_ratio)
+            ),
+            "calmar_ratio": (
+                None if metrics.calmar_ratio is None else str(metrics.calmar_ratio)
+            ),
+            "benchmark_exposure_matched_pct": str(metrics.benchmark_exposure_matched_pct),
+            "worst_trade_pct": (
+                None if metrics.worst_trade_pct is None else str(metrics.worst_trade_pct)
+            ),
+            "best_trade_pct": (
+                None if metrics.best_trade_pct is None else str(metrics.best_trade_pct)
+            ),
             "trades": [
                 {
                     "entry_time": trade.entry_time.isoformat(),
@@ -314,6 +343,7 @@ class BacktestEngine:
                 skipped_entries,
                 maker_fills,
                 limit_expiries,
+                timeframe=config.timeframe,
             ),
             trades=trades,
             equity_curve=equity_curve,
@@ -383,6 +413,7 @@ class BacktestEngine:
         skipped_entries: int = 0,
         maker_fills: int = 0,
         limit_expiries: int = 0,
+        timeframe: str = "1h",
     ) -> BacktestMetrics:
         final_equity = equity_curve[-1][1]
         fees_total = sum(
@@ -426,6 +457,64 @@ class BacktestEngine:
             if total
             else Decimal(0)
         )
+
+        # Sprint 23 honest metrics (audit E-2). Ratio stats use float
+        # arithmetic on equity-curve returns (statistics only — no money
+        # path touches these values).
+        worst_trade = min((trade.pnl_pct for trade in trades), default=None)
+        best_trade = max((trade.pnl_pct for trade in trades), default=None)
+        seconds_per_year = 365.25 * 24 * 3600
+        span_seconds = (
+            candles[-1].start_time - candles[0].start_time
+        ).total_seconds()
+        years = span_seconds / seconds_per_year if span_seconds > 0 else 0.0
+        cagr: Decimal | None = None
+        if years > 0 and self.initial_quote > 0:
+            if final_equity <= 0:
+                cagr = Decimal(-100)
+            else:
+                growth = float(final_equity / self.initial_quote)
+                cagr = Decimal(str((growth ** (1.0 / years) - 1.0) * 100))
+        calmar: Decimal | None = None
+        if cagr is not None and max_drawdown > 0:
+            calmar = cagr / max_drawdown
+        try:
+            periods_per_year = seconds_per_year / granularity_seconds(
+                granularity_for_timeframe(timeframe)
+            )
+        except (KeyError, ValueError):
+            periods_per_year = 365.25
+        equities = [float(value) for _, value in equity_curve]
+        returns = [
+            equities[i] / equities[i - 1] - 1.0
+            for i in range(1, len(equities))
+            if equities[i - 1] > 0
+        ]
+        sharpe: Decimal | None = None
+        sortino: Decimal | None = None
+        if len(returns) >= 2:
+            mean = sum(returns) / len(returns)
+            variance = sum((r - mean) ** 2 for r in returns) / len(returns)
+            stdev = variance**0.5
+            if stdev > 0:
+                sharpe = Decimal(str(mean / stdev * periods_per_year**0.5))
+            downside_var = sum(min(r, 0.0) ** 2 for r in returns) / len(returns)
+            downside_dev = downside_var**0.5
+            if downside_dev > 0:
+                sortino = Decimal(str(mean / downside_dev * periods_per_year**0.5))
+        # Exposure-matched benchmark: fee-adjusted buy-and-hold scaled by
+        # the sizing fraction (same initial capital at risk).
+        bench_entry = self.assumptions.entry_fill(candles[0].open)
+        bench_exit = self.assumptions.exit_fill(candles[-1].close)
+        bench_spent = bench_entry * (Decimal(1) + self.assumptions.fee_rate)
+        bench_received = bench_exit * (Decimal(1) - self.assumptions.fee_rate)
+        bench_matched = (
+            (bench_received / bench_spent - Decimal(1))
+            * self._position_fraction
+            * Decimal(100)
+            if bench_spent > 0
+            else Decimal(0)
+        )
         return BacktestMetrics(
             net_return_pct=net_return,
             gross_return_pct=gross_return,
@@ -445,4 +534,11 @@ class BacktestEngine:
             skipped_entries=skipped_entries,
             maker_fills=maker_fills,
             limit_expiries=limit_expiries,
+            cagr_pct=cagr,
+            sharpe_ratio=sharpe,
+            sortino_ratio=sortino,
+            calmar_ratio=calmar,
+            benchmark_exposure_matched_pct=bench_matched,
+            worst_trade_pct=worst_trade,
+            best_trade_pct=best_trade,
         )

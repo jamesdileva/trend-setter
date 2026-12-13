@@ -23,6 +23,7 @@ interface CompareResult {
     strategy_name: string;
     params: string;
     full_net_return_pct: string;
+    exposure_matched_net_return_pct?: string;
     max_drawdown_pct: string;
     trade_count: number;
   } | null;
@@ -103,6 +104,14 @@ export function StrategyCompareCard() {
             {Number(result.benchmark.full_net_return_pct).toFixed(1)}%
           </b>{" "}
           (max drawdown {Number(result.benchmark.max_drawdown_pct).toFixed(1)}%)
+          {result.benchmark.exposure_matched_net_return_pct && (
+            <>
+              {" "}· at the strategies' 50% sizing:{" "}
+              <b className={returnClass(result.benchmark.exposure_matched_net_return_pct)}>
+                {Number(result.benchmark.exposure_matched_net_return_pct).toFixed(1)}%
+              </b>
+            </>
+          )}
         </p>
       )}
 

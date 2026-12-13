@@ -90,6 +90,35 @@ class TestCompareStrategies:
             "too few trades to judge",
         }
 
+    def test_benchmark_includes_exposure_matched_figure(self):
+        # Sprint 23 (audit E-2): 100% B&H +100% price move at 1% fees is
+        # +96.04% fee-adjusted; exposure-matched at 50% sizing is +48.02%.
+        from trendbot.application.strategy_compare import buy_and_hold_metrics
+        from trendbot.backtesting.assumptions import FeeAssumptions
+
+        candles = [
+            Candle(
+                product_id="BTC-USD",
+                granularity="ONE_HOUR",
+                start_time=START + i * HOURLY,
+                open=Decimal(p),
+                high=Decimal(p) + 1,
+                low=Decimal(p) - 1,
+                close=Decimal(p),
+                volume=Decimal(1),
+            )
+            for i, p in enumerate([100, 200])
+        ]
+        bench = buy_and_hold_metrics(
+            candles, FeeAssumptions(fee_bps=100.0, slippage_bps=0.0)
+        )
+        assert Decimal(bench["full_net_return_pct"]) == pytest.approx(  # type: ignore[arg-type]
+            Decimal("96.04"), abs=Decimal("0.01")
+        )
+        assert Decimal(bench["exposure_matched_net_return_pct"]) == pytest.approx(  # type: ignore[arg-type]
+            Decimal("48.02"), abs=Decimal("0.01")
+        )
+
     def test_insufficient_data_raises_plain_language_error(self, db):
         CandleRepository(db).upsert_many(
             [

@@ -176,3 +176,28 @@ class TestPersistence:
         still_active = configs.get_active("ema_rsi_baseline")
         assert still_active is not None
         assert still_active.config_hash == "hash-active"
+
+
+class TestEvidenceNote:
+    """Sprint 23 (audit E-2): results must say how few trades they rest on."""
+
+    @pytest.mark.parametrize(
+        ("count", "level"),
+        [
+            (0, "too few trades to judge"),
+            (2, "too few trades to judge"),
+            (3, "weak evidence"),
+            (9, "weak evidence"),
+            (10, "small sample"),
+            (29, "small sample"),
+            (30, "solid sample"),
+            (500, "solid sample"),
+        ],
+    )
+    def test_thresholds(self, count, level):
+        from trendbot.application.backtest_service import evidence_note
+
+        note = evidence_note(count)
+        assert note["level"] == level
+        assert note["trade_count"] == count
+        assert isinstance(note["message"], str) and note["message"]

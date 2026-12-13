@@ -260,6 +260,76 @@ class TestDailyTimeframe:
         assert result.metrics.trade_count == 1
 
 
+class TestHonestMetrics:
+    """Sprint 23 (audit E-2): CAGR/Sharpe/Sortino/Calmar, same-risk
+    benchmark, trade extremes — hand-checkable pins."""
+
+    def test_exposure_matched_benchmark_hand_math(self):
+        # Price 100 → 200 (+100% fee-free). Fee-adjusted B&H at 1% fees:
+        # spent 100*1.01=101, received 200*0.99=198 → +96.04%. At the
+        # strategy's 50% sizing fraction the fair comparator is +48.02%.
+        result = run_with({}, [(100, 100), (200, 200)], fee_bps=100.0)
+        assert result.metrics.benchmark_return_pct == Decimal("100")
+        assert result.metrics.benchmark_exposure_matched_pct == pytest.approx(
+            Decimal("48.02"), abs=Decimal("0.01")
+        )
+        assert result.metrics.trade_count == 0
+        assert result.metrics.worst_trade_pct is None
+        assert result.metrics.best_trade_pct is None
+
+    def test_cagr_over_two_year_daily_span(self):
+        daily = timedelta(days=1)
+        candles = [
+            Candle(
+                product_id="BTC-USD",
+                granularity="ONE_DAY",
+                start_time=START + index * daily,
+                open=Decimal(100 if index < 730 else 200),
+                high=Decimal(101 if index < 730 else 201),
+                low=Decimal(99 if index < 730 else 199),
+                close=Decimal(100 if index < 730 else 200),
+                volume=Decimal(1),
+            )
+            for index in range(731)
+        ]
+        scripted = ScriptedStrategy(
+            {0: "buy", 729: "sell"}, candle_times=[c.start_time for c in candles]
+        )
+        runner = engine()
+        runner.strategy = scripted
+        result = runner.run(
+            candles, EmaRsiConfig(product_id="BTC-USD", timeframe="1d")
+        )
+        # +50% over 730 days ≈ +22.5% CAGR; drawdown 0 (monotone up) → Calmar None.
+        assert result.metrics.cagr_pct == pytest.approx(
+            Decimal("22.5"), abs=Decimal("0.5")
+        )
+        assert result.metrics.calmar_ratio is None
+        assert result.metrics.worst_trade_pct == pytest.approx(
+            Decimal("100"), abs=Decimal("0.01")
+        )
+
+    def test_flat_series_ratio_metrics_are_none_not_crashes(self):
+        result = run_with({}, [(100, 100)] * 10)
+        assert result.metrics.cagr_pct == Decimal("0")
+        assert result.metrics.sharpe_ratio is None
+        assert result.metrics.sortino_ratio is None
+        assert result.metrics.calmar_ratio is None
+
+    def test_worst_best_trade_from_losing_scenario(self):
+        result = run_with(
+            {0: "buy", 1: "sell"},
+            [(100, 100), (110, 110), (90, 90), (100, 100)],
+            fee_bps=100.0,
+        )
+        assert result.metrics.worst_trade_pct == pytest.approx(
+            Decimal("-20"), abs=Decimal("0.01")
+        )
+        assert result.metrics.best_trade_pct == pytest.approx(
+            Decimal("-20"), abs=Decimal("0.01")
+        )
+
+
 class TestLimitTouchModel:
     """Sprint 20: resting limit entries fill only on traded-through
     candles at the limit price with the maker fee; expiry is counted."""

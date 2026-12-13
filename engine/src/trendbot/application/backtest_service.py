@@ -31,6 +31,36 @@ SIMULATION_WARNING = (
 )
 
 
+def evidence_note(trade_count: int) -> dict[str, object]:
+    """How much weight a backtest result can bear, by trade count (E-2).
+
+    A result resting on a handful of trades is mostly noise; say so in
+    the payload instead of letting a large net-return number speak alone.
+    """
+    if trade_count >= 30:
+        level, message = (
+            "solid sample",
+            f"Based on {trade_count} trades — a meaningful sample, still not a guarantee.",
+        )
+    elif trade_count >= 10:
+        level, message = (
+            "small sample",
+            f"Based on only {trade_count} trades — treat as indicative, not conclusive.",
+        )
+    elif trade_count >= 3:
+        level, message = (
+            "weak evidence",
+            f"Based on only {trade_count} trades — weak evidence; a few lucky "
+            "trades can dominate this result.",
+        )
+    else:
+        level, message = (
+            "too few trades to judge",
+            f"Based on {trade_count} trade(s) — too few trades to judge this strategy.",
+        )
+    return {"trade_count": trade_count, "level": level, "message": message}
+
+
 class InsufficientDataError(RuntimeError):
     """Raised when the stored candle range cannot support a backtest."""
 
@@ -118,6 +148,38 @@ def run_backtest_over_store(
             "in_sample_trades": in_result.metrics.trade_count,
             "out_of_sample_trades": out_result.metrics.trade_count,
             "in_sample_fraction": in_sample_fraction,
+            "cagr_pct": (
+                None if result.metrics.cagr_pct is None else str(result.metrics.cagr_pct)
+            ),
+            "sharpe_ratio": (
+                None
+                if result.metrics.sharpe_ratio is None
+                else str(result.metrics.sharpe_ratio)
+            ),
+            "sortino_ratio": (
+                None
+                if result.metrics.sortino_ratio is None
+                else str(result.metrics.sortino_ratio)
+            ),
+            "calmar_ratio": (
+                None
+                if result.metrics.calmar_ratio is None
+                else str(result.metrics.calmar_ratio)
+            ),
+            "benchmark_return_pct": str(result.metrics.benchmark_return_pct),
+            "benchmark_exposure_matched_pct": str(
+                result.metrics.benchmark_exposure_matched_pct
+            ),
+            "worst_trade_pct": (
+                None
+                if result.metrics.worst_trade_pct is None
+                else str(result.metrics.worst_trade_pct)
+            ),
+            "best_trade_pct": (
+                None
+                if result.metrics.best_trade_pct is None
+                else str(result.metrics.best_trade_pct)
+            ),
         },
     )
     if persist and run_id is not None:
@@ -133,6 +195,7 @@ def run_backtest_over_store(
         "config_hash": config.config_hash(),
         "assumptions": assumptions.as_dict(),
         "result": result.summary_dict(),
+        "evidence": evidence_note(result.metrics.trade_count),
         "out_of_sample": {
             "in_sample_fraction": in_sample_fraction,
             "in_sample": {
@@ -145,5 +208,6 @@ def run_backtest_over_store(
                 "net_return_pct": str(out_result.metrics.net_return_pct),
                 "trade_count": out_result.metrics.trade_count,
             },
+            "evidence": evidence_note(out_result.metrics.trade_count),
         },
     }

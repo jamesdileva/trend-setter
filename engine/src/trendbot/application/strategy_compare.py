@@ -56,6 +56,8 @@ CAVEATS: tuple[str, ...] = (
     "Picking the best of several backtests overstates likely future "
     "performance. Treat the ranking as candidates to paper-trade, not "
     "promises.",
+    "The buy-and-hold benchmark is shown at full investment and at the "
+    "strategies' exposure-matched sizing (50%); compare like with like.",
     "Past performance does not guarantee future results.",
 )
 
@@ -105,10 +107,16 @@ def buy_and_hold_metrics(
             drawdown = (peak - candle.close) / peak * Decimal(100)
             max_drawdown = max(max_drawdown, drawdown)
 
+    # Sprint 23 (audit E-2): the strategies risk 50% of equity (the
+    # run_backtest_over_store defaults: $500 of $1000), so a 100%-invested
+    # benchmark overstates the comparison hurdle. Exposure-matched figure
+    # scales the same fee-adjusted return by that fraction.
+    matched_fraction = Decimal("0.5")
     return {
         "strategy_name": "buy_and_hold_benchmark",
         "params": "buy first open, sell last close",
         "full_net_return_pct": str(net_return_pct),
+        "exposure_matched_net_return_pct": str(net_return_pct * matched_fraction),
         "max_drawdown_pct": str(max_drawdown),
         "trade_count": 1,
     }
