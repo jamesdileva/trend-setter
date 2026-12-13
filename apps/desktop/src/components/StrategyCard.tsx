@@ -38,8 +38,12 @@ export function StrategyCard({
   const [config, setConfig] = useState<StrategyConfigView | null>(null);
   const [loop, setLoop] = useState<PaperLoopStatus | null>(null);
   const [draft, setDraft] = useState<Draft>(DEFAULT_DRAFT);
-  // Product the draft was initialized from; switching products re-seeds it.
+  const [donchianDraft, setDonchianDraft] = useState({ entry: "20", exit: "10" });
+  const [strategyName, setStrategyName] = useState<string>("ema_rsi_baseline");
+  const isDonchian = strategyName === "donchian_breakout";
+  // Strategy+product the draft was initialized from; switching re-seeds it.
   const draftLoadedFor = useRef<string | null>(null);
+  const draftKey = `${strategyName}:${productId}`;
   const [decision, setDecision] = useState<StrategyDecisionView | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -51,29 +55,36 @@ export function StrategyCard({
     let cancelled = false;
     // The active config rarely changes, but recent_signals (the automated
     // decision history) grows every candle — poll so the history stays live.
-    if (draftLoadedFor.current !== productId) {
+    if (draftLoadedFor.current !== draftKey) {
       draftLoadedFor.current = null;
       setDecision(null);
     }
     const refresh = (): void => {
       void api
-        .getStrategyCurrent(productId)
+        .getStrategyCurrent(productId, strategyName)
         .then((response) => {
           if (cancelled || !response || typeof response.body !== "object" || response.body === null) {
             return;
           }
           const view = response.body as StrategyConfigView;
           setConfig(view);
-          if (view.config && draftLoadedFor.current !== productId) {
-            // Initialize the editable fields once per product; the poll
-            // must not clobber values the user is typing.
-            draftLoadedFor.current = productId;
-            setDraft({
-              fast: String(view.config.fast_ema_period),
-              slow: String(view.config.slow_ema_period),
-              rsi: String(view.config.rsi_period),
-              ceiling: String(view.config.rsi_entry_ceiling),
-            });
+          if (view.config && draftLoadedFor.current !== draftKey) {
+            // Initialize the editable fields once per strategy+product;
+            // the poll must not clobber values the user is typing.
+            draftLoadedFor.current = draftKey;
+            if (isDonchian) {
+              setDonchianDraft({
+                entry: String(view.config.entry_lookback ?? 20),
+                exit: String(view.config.exit_lookback ?? 10),
+              });
+            } else {
+              setDraft({
+                fast: String(view.config.fast_ema_period ?? 20),
+                slow: String(view.config.slow_ema_period ?? 50),
+                rsi: String(view.config.rsi_period ?? 14),
+                ceiling: String(view.config.rsi_entry_ceiling ?? 70),
+              });
+            }
           }
         })
         .catch(() => undefined);
@@ -84,7 +95,7 @@ export function StrategyCard({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [api, productId]);
+  }, [api, productId, strategyName, draftKey, isDonchian]);
 
   // The automated loop's liveness: last decision, last evaluated candle.
   useEffect(() => {
@@ -113,18 +124,29 @@ export function StrategyCard({
     setBusy(true);
     setNotice(null);
     try {
-      const response = await api.saveStrategyConfig({
-        product_id: productId,
-        timeframe,
-        fast_ema_period: Number(draft.fast),
-        slow_ema_period: Number(draft.slow),
-        rsi_period: Number(draft.rsi),
-        rsi_entry_ceiling: Number(draft.ceiling),
-      });
+      const response = await api.saveStrategyConfig(
+        isDonchian
+          ? {
+              strategy_name: strategyName,
+              product_id: productId,
+              timeframe,
+              entry_lookback: Number(donchianDraft.entry),
+              exit_lookback: Number(donchianDraft.exit),
+            }
+          : {
+              strategy_name: strategyName,
+              product_id: productId,
+              timeframe,
+              fast_ema_period: Number(draft.fast),
+              slow_ema_period: Number(draft.slow),
+              rsi_period: Number(draft.rsi),
+              rsi_entry_ceiling: Number(draft.ceiling),
+            },
+      );
       const body = (response?.body ?? {}) as { status?: string; message?: string; version?: number };
       if (response?.status === 200) {
         setNotice({ kind: "ok", text: `Saved. The new settings apply from the next completed candle (version ${body.version ?? 1}).` });
-        const refreshed = await api.getStrategyCurrent(productId);
+        const refreshed = await api.getStrategyCurrent(productId, strategyName);
         if (refreshed && typeof refreshed.body === "object" && refreshed.body !== null) {
           setConfig(refreshed.body as StrategyConfigView);
         }
@@ -136,7 +158,7 @@ export function StrategyCard({
     } finally {
       setBusy(false);
     }
-  }, [api, draft, productId, timeframe]);
+  }, [api, draft, donchianDraft, isDonchian, productId, strategyName, timeframe]);
 
   const handleEvaluate = useCallback(async () => {
     if (!api) {
@@ -199,11 +221,19 @@ export function StrategyCard({
               candles — the engine checks the strategy automatically every time a candle
               completes.
             </p>
-            <p className="meta">
-              Fast EMA {config.config.fast_ema_period} · slow EMA {config.config.slow_ema_period} ·
-              RSI {config.config.rsi_period}, buys only when RSI is below{" "}
-              {config.config.rsi_entry_ceiling}.
-            </p>
+            {isDonchian ? (
+              <p className="meta">
+                Donchian breakout: buys above the highest high of the last{" "}
+                {config.config.entry_lookback} candles; exits below the lowest low of
+                the last {config.config.exit_lookback}.
+              </p>
+            ) : (
+              <p className="meta">
+                Fast EMA {config.config.fast_ema_period} · slow EMA {config.config.slow_ema_period} ·
+                RSI {config.config.rsi_period}, buys only when RSI is below{" "}
+                {config.config.rsi_entry_ceiling}.
+              </p>
+            )}
             <p className="meta">
               Automated checking:{" "}
               <b className={loop?.running ? "state-running" : "state-stopped"}>
@@ -246,6 +276,44 @@ export function StrategyCard({
         )}
       </div>
 
+      <div className="market-picker">
+        <label>
+          Strategy
+          <select
+            value={strategyName}
+            onChange={(event) => setStrategyName(event.target.value)}
+          >
+            <option value="ema_rsi_baseline">EMA crossover + RSI (EMA account)</option>
+            <option value="donchian_breakout">Donchian breakout (separate account)</option>
+          </select>
+        </label>
+      </div>
+      {isDonchian ? (
+        <div className="strategy-fields">
+          <label>
+            Entry lookback (candles)
+            <input
+              type="number"
+              value={donchianDraft.entry}
+              onChange={(event) =>
+                setDonchianDraft({ ...donchianDraft, entry: event.target.value })
+              }
+              min={5}
+            />
+          </label>
+          <label>
+            Exit lookback (candles)
+            <input
+              type="number"
+              value={donchianDraft.exit}
+              onChange={(event) =>
+                setDonchianDraft({ ...donchianDraft, exit: event.target.value })
+              }
+              min={2}
+            />
+          </label>
+        </div>
+      ) : (
       <div className="strategy-fields">
         <label>
           Fast EMA period
@@ -283,15 +351,27 @@ export function StrategyCard({
           />
         </label>
       </div>
+      )}
 
       <div className="controls">
         <button type="button" onClick={() => void handleSave()} disabled={busy}>
           Save &amp; apply
         </button>
-        <button type="button" onClick={() => void handleEvaluate()} disabled={busy || !configured}>
+        <button
+          type="button"
+          onClick={() => void handleEvaluate()}
+          disabled={busy || !configured || isDonchian}
+          title={isDonchian ? "Manual evaluate uses the EMA baseline; Donchian trades automatically once saved" : undefined}
+        >
           Evaluate now
         </button>
       </div>
+      {isDonchian && (
+        <p className="meta">
+          Donchian trades automatically in its own paper account once saved — manual
+          evaluate above applies to the EMA baseline.
+        </p>
+      )}
       {!configured && (
         <p className="meta">Save a configuration first — evaluation needs one.</p>
       )}

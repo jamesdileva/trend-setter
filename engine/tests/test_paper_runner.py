@@ -378,6 +378,37 @@ class TestPaperTimeframes:
         assert len(problems) == 1
 
 
+class TestDonchianRunner:
+    """Sprint 27: Donchian engine builds only when a Donchian config is
+    saved, on its own account, alongside the EMA engine."""
+
+    def test_donchian_engine_builds_beside_ema(self, db):
+        engine = StrategyEngine(db)
+        engine.set_config(product_id="BTC-USD", timeframe="1h", rsi_entry_ceiling=97.0)
+        engine.set_config(
+            product_id="BTC-USD",
+            timeframe="1h",
+            strategy_name="donchian_breakout",
+            entry_lookback=20,
+            exit_lookback=10,
+        )
+        clock = {"now": START + 50 * HOURLY}
+        runner = PaperLoopRunner(
+            db,
+            products=("BTC-USD",),
+            now_provider=lambda: clock["now"],
+            assumptions=FeeAssumptions(),
+        )
+        TestMultiProduct.add_upto(db, "BTC-USD", 50)
+        runner.cycle()
+        assert ("paper", "BTC-USD") in runner._engines
+        assert ("donchian", "BTC-USD") in runner._engines
+        accounts = runner.status.details["accounts"]
+        assert accounts["paper"]["cash"] is not None
+        assert accounts["donchian"]["cash"] is not None
+        assert runner._engines[("donchian", "BTC-USD")].account_kind == "donchian"
+
+
 class TestMultiProduct:
     """Sprint 21 (audit P-1): per-product engines on shared cash."""
 
@@ -432,7 +463,7 @@ class TestMultiProduct:
             self.add_upto(db, "BTC-USD", count)
             self.add_upto(db, "ETH-USD", count)
             runner.cycle()
-        assert set(runner._engines) == {"BTC-USD", "ETH-USD"}
+        assert set(runner._engines) == {("paper", "BTC-USD"), ("paper", "ETH-USD")}
         btc = PositionRepository(db).get("BTC-USD")
         eth = PositionRepository(db).get("ETH-USD")
         assert btc is not None and (btc.size or Decimal(0)) > 0
@@ -442,7 +473,7 @@ class TestMultiProduct:
         assert cash == pytest.approx(Decimal("983.935"), abs=Decimal("0.01"))
         by_product = runner.status.details["by_product"]
         assert set(by_product) == {"BTC-USD", "ETH-USD"}
-        assert runner._engine is runner._engines["BTC-USD"]  # primary alias
+        assert runner._engine is runner._engines[("paper", "BTC-USD")]  # EMA primary alias
 
     def test_unconfigured_product_gets_no_engine(self, db):
         engine = StrategyEngine(db)
@@ -456,7 +487,7 @@ class TestMultiProduct:
         )
         self.add_upto(db, "BTC-USD", 50)
         runner.cycle()
-        assert set(runner._engines) == {"BTC-USD"}
+        assert set(runner._engines) == {("paper", "BTC-USD")}
         assert runner.status.running is True
 
     def test_bad_timeframe_for_one_product_does_not_stop_other(self, db):
@@ -480,6 +511,6 @@ class TestMultiProduct:
         )
         self.add_upto(db, "BTC-USD", 50)
         runner.cycle()
-        assert set(runner._engines) == {"BTC-USD"}
+        assert set(runner._engines) == {("paper", "BTC-USD")}
         assert "config_error:ETH-USD" in runner.status.details
         assert runner.status.running is True

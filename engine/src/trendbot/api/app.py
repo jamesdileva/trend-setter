@@ -342,9 +342,21 @@ def create_app(
 
     @app.post("/paper/reset", dependencies=[Depends(require_local_token)])
     def paper_reset(payload: PaperResetRequest) -> JSONResponse:
-        """Wipe simulated balances/history. Requires confirm=true."""
+        """Wipe simulated balances/history. Requires confirm=true.
+
+        ``account_kind`` ("paper" default | "donchian") selects which
+        local paper account to reset; the other is untouched (Sprint 27).
+        """
+        if payload.account_kind not in ("paper", "donchian"):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "invalid_config",
+                    "message": "Unknown paper account. Choose paper or donchian.",
+                },
+            )
         try:
-            paper_account.reset(confirm=payload.confirm)
+            PaperAccount(database, payload.account_kind).reset(confirm=payload.confirm)
         except ResetNotConfirmedError as exc:
             return JSONResponse(
                 status_code=400,
@@ -362,8 +374,8 @@ def create_app(
         positions_repo = PositionRepository(database)
         cash = paper_account.cash()
 
-        def position_view(product_id: str) -> dict[str, object]:
-            pos = positions_repo.get(product_id)
+        def position_view(product_id: str, account_kind: str = "paper") -> dict[str, object]:
+            pos = positions_repo.get(product_id, account_kind)
             pos_size = (pos.size if pos else Decimal(0)) or Decimal(0)
             return {
                 "product_id": product_id,
@@ -388,6 +400,24 @@ def create_app(
             # Sprint 24 adds the per-product list the UI picker renders.
             "position": position_view("BTC-USD"),
             "positions": [position_view(pid) for pid in SUPPORTED_PRODUCTS],
+            # Sprint 27: both local paper accounts (EMA + Donchian).
+            # Legacy top-level fields above describe the EMA account.
+            "accounts": {
+                "ema": {
+                    "cash": str(cash),
+                    "starting_balance": str(paper_account.starting_balance()),
+                    "positions": [position_view(pid) for pid in SUPPORTED_PRODUCTS],
+                },
+                "donchian": {
+                    "cash": str(PaperAccount(database, "donchian").cash()),
+                    "starting_balance": str(
+                        PaperAccount(database, "donchian").starting_balance()
+                    ),
+                    "positions": [
+                        position_view(pid, "donchian") for pid in SUPPORTED_PRODUCTS
+                    ],
+                },
+            },
             "recent_snapshots": [
                 {
                     "available": str(row.available),
@@ -485,6 +515,9 @@ def create_app(
                 entry_window_candles=payload.entry_window_candles,
                 atr_period=payload.atr_period,
                 stop_atr_multiple=payload.stop_atr_multiple,
+                strategy_name=payload.strategy_name,
+                entry_lookback=payload.entry_lookback,
+                exit_lookback=payload.exit_lookback,
             )
         except Exception as exc:  # noqa: BLE001 - plain-language validation errors
             return JSONResponse(
@@ -494,28 +527,24 @@ def create_app(
         return JSONResponse(status_code=200, content=result)
 
     @app.get("/strategy/current", dependencies=[Depends(require_local_token)])
-    def current_strategy(product_id: str | None = None) -> dict[str, object]:
+    def current_strategy(
+        product_id: str | None = None,
+        strategy_name: str = "ema_rsi_baseline",
+    ) -> dict[str, object]:
         """The active strategy configuration, or not-configured status.
 
         ``product_id`` selects that product's active config (Sprint 21);
-        omitted returns the primary (BTC-USD) config as before.
+        ``strategy_name`` selects EMA baseline (default) or Donchian
+        breakout (Sprint 27). Omitted product returns the primary config.
         """
-        config = strategy_engine.current_config(product_id)
+        config = strategy_engine.current_config(product_id, strategy_name)
         if config is None:
             return {"configured": False}
         return {
             "configured": True,
             "config": {
-                "product_id": config.product_id,
-                "timeframe": config.timeframe,
-                "fast_ema_period": config.fast_ema_period,
-                "slow_ema_period": config.slow_ema_period,
-                "rsi_period": config.rsi_period,
-                "rsi_entry_ceiling": config.rsi_entry_ceiling,
-                "rsi_exit_floor": config.rsi_exit_floor,
-                "entry_window_candles": config.entry_window_candles,
-                "atr_period": config.atr_period,
-                "stop_atr_multiple": config.stop_atr_multiple,
+                **config.to_dict(),
+                "strategy_name": strategy_name,
                 "config_hash": config.config_hash(),
             },
             "recent_signals": strategy_engine.recent_signals(config.product_id, config.timeframe),

@@ -252,12 +252,24 @@ class FillRecord(Base):
 
 
 class Position(Base):
-    """Derived/current position snapshot per product (exchange truth wins)."""
+    """Derived/current position snapshot per product (exchange truth wins).
+
+    Sprint 27: scoped by paper account kind ('paper' = EMA account,
+    'donchian' = separate Donchian paper account) so both strategies can
+    hold the same product side-by-side.
+    """
 
     __tablename__ = "positions"
 
+    __table_args__ = (
+        UniqueConstraint(
+            "product_id", "account_kind", name="uq_position_product_account"
+        ),
+    )
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    product_id: Mapped[str] = mapped_column(String, unique=True)
+    product_id: Mapped[str] = mapped_column(String)
+    account_kind: Mapped[str] = mapped_column(String, default="paper")
     side: Mapped[str | None] = mapped_column(String, nullable=True)
     size: Mapped[Decimal] = mapped_column(DecimalString, default=Decimal("0"))
     average_entry_price: Mapped[Decimal | None] = mapped_column(
@@ -361,8 +373,13 @@ class DailyAccounting(Base):
 
     __tablename__ = "daily_accounting"
 
+    __table_args__ = (
+        UniqueConstraint("day", "account_kind", name="uq_daily_day_account"),
+    )
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    day: Mapped[str] = mapped_column(String, unique=True)
+    day: Mapped[str] = mapped_column(String)
+    account_kind: Mapped[str] = mapped_column(String, default="paper")
     baseline_equity: Mapped[Decimal | None] = mapped_column(DecimalString, nullable=True)
     realized_pnl: Mapped[Decimal] = mapped_column(DecimalString, default=Decimal("0"))
     unrealized_pnl: Mapped[Decimal] = mapped_column(DecimalString, default=Decimal("0"))

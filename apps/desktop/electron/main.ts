@@ -90,14 +90,25 @@ if (!gotLock) {
     ipcMain.handle("coinbase:test", () => supervisor?.engineRequest("/coinbase/test-connection", "POST"));
     ipcMain.handle("coinbase:disconnect", () => supervisor?.engineRequest("/coinbase/disconnect", "POST"));
     ipcMain.handle("market-data:get-status", () => supervisor?.engineRequest("/market-data/status"));
-    ipcMain.handle("strategy:get-current", (_event, payload?: { productId?: string }) => {
-      const productId = payload?.productId;
-      const query =
-        productId === "BTC-USD" || productId === "ETH-USD"
-          ? `?product_id=${productId}`
-          : "";
-      return supervisor?.engineRequest(`/strategy/current${query}`);
-    });
+    ipcMain.handle(
+      "strategy:get-current",
+      (_event, payload?: { productId?: string; strategyName?: string }) => {
+        const params = new URLSearchParams();
+        if (payload?.productId === "BTC-USD" || payload?.productId === "ETH-USD") {
+          params.set("product_id", payload.productId);
+        }
+        if (
+          payload?.strategyName === "ema_rsi_baseline" ||
+          payload?.strategyName === "donchian_breakout"
+        ) {
+          params.set("strategy_name", payload.strategyName);
+        }
+        const query = params.toString();
+        return supervisor?.engineRequest(
+          `/strategy/current${query ? `?${query}` : ""}`,
+        );
+      },
+    );
     ipcMain.handle("strategy:save-config", (_event, payload: Record<string, unknown>) =>
       supervisor?.engineRequest("/strategy/config", "POST", payload),
     );

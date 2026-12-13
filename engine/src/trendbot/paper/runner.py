@@ -34,6 +34,15 @@ from trendbot.market_data.granularity import granularity_for_timeframe
 from trendbot.market_data.rollup import DERIVABLE_TARGETS, HourlyRollupService
 from trendbot.notifications import NotificationService
 from trendbot.paper.engine import PaperStatus, PaperTradingEngine
+from trendbot.strategies.config import DONCHIAN_STRATEGY_NAME, STRATEGY_NAME
+
+# Sprint 27: paper account kinds paired with their strategy. Each kind
+# has fully separate simulated cash/positions (local simulation only —
+# no exchange account involved).
+_ACCOUNT_STRATEGIES: tuple[tuple[str, str], ...] = (
+    ("paper", STRATEGY_NAME),
+    ("donchian", DONCHIAN_STRATEGY_NAME),
+)
 
 
 class PaperLoopRunner:
@@ -71,11 +80,11 @@ class PaperLoopRunner:
             fill_model=FILL_MODEL_LIMIT_TOUCH
         )
         self.status = status or PaperStatus()
-        # Sprint 21: one engine (and status) per configured product.
-        # ``self._engine`` remains as a primary-product alias for
+        # Sprint 21/27: one engine (and status) per (account, product).
+        # ``self._engine`` remains as the EMA-primary alias for
         # compatibility with existing callers/tests.
-        self._engines: dict[str, PaperTradingEngine] = {}
-        self._statuses: dict[str, PaperStatus] = {}
+        self._engines: dict[tuple[str, str], PaperTradingEngine] = {}
+        self._statuses: dict[tuple[str, str], PaperStatus] = {}
         self._engine: PaperTradingEngine | None = None
         self._stop_requested = False
         self._config_error_hashes: dict[str, str] = {}
@@ -118,66 +127,84 @@ class PaperLoopRunner:
         results: dict[str, str] = {}
         primary_status: PaperStatus | None = None
         any_engine = False
-        for product_id in self._products:
-            config = self._strategy_engine.current_config(product_id)
-            if config is None:
-                continue  # product not configured: no engine, no trading
+        for kind, strategy_name in _ACCOUNT_STRATEGIES:
+            for product_id in self._products:
+                config = self._strategy_engine.current_config(product_id, strategy_name)
+                if config is None:
+                    continue  # not configured for this account+product
 
-            # Audit D-2 (per product): a config saved before the
-            # set_config guard must never idle silently. Finer than the
-            # feed (1m) cannot be derived; surface a loud config error
-            # for THIS product without stopping the others (P-1).
-            granularity = granularity_for_timeframe(config.timeframe)
-            if granularity not in ("FIVE_MINUTE", *DERIVABLE_TARGETS):
-                message = (
-                    f"Paper trading {product_id} at {config.timeframe} isn't "
-                    "available: the live feed records 5-minute candles, so "
-                    "1-minute candles can't be derived live. Choose 5m, 15m, "
-                    "1h, 4h, or 1d in the strategy settings."
-                )
-                self.status.details[f"config_error:{product_id}"] = message
-                self.status.details.setdefault("config_error", message)
-                if self._config_error_hashes.get(product_id) != config.config_hash():
-                    self._config_error_hashes[product_id] = config.config_hash()
-                    if self._notifier is not None:
-                        self._notifier.problem("paper_config_error", message)
-                continue
+                # Audit D-2 (per account+product): a config saved before
+                # the set_config guard must never idle silently. Finer
+                # than the feed (1m) cannot be derived; surface a loud
+                # config error for THIS slot without stopping others.
+                granularity = granularity_for_timeframe(config.timeframe)
+                if granularity not in ("FIVE_MINUTE", *DERIVABLE_TARGETS):
+                    message = (
+                        f"Paper trading {product_id} at {config.timeframe} isn't "
+                        "available: the live feed records 5-minute candles, so "
+                        "1-minute candles can't be derived live. Choose 5m, 15m, "
+                        "1h, 4h, or 1d in the strategy settings."
+                    )
+                    err_key = (
+                        f"config_error:{product_id}"
+                        if kind == "paper"
+                        else f"config_error:{kind}:{product_id}"
+                    )
+                    self.status.details[err_key] = message
+                    self.status.details.setdefault("config_error", message)
+                    hash_key = f"{kind}:{product_id}"
+                    if self._config_error_hashes.get(hash_key) != config.config_hash():
+                        self._config_error_hashes[hash_key] = config.config_hash()
+                        if self._notifier is not None:
+                            self._notifier.problem("paper_config_error", message)
+                    continue
 
-            any_engine = True
-            status = self._statuses.setdefault(product_id, PaperStatus())
-            if primary_status is None:
-                primary_status = status
-            engine = self._engines.get(product_id)
-            if engine is None or engine.config.config_hash() != config.config_hash():
-                # New/changed strategy for this product: discard its
-                # in-memory window and rebuild. Positions and cash persist
-                # in the database; recover() cancels in-flight intents.
-                engine = PaperTradingEngine(
-                    self._database,
-                    self._adapter,
-                    product_id=config.product_id,
-                    timeframe=config.timeframe,
-                    config=config,
-                    assumptions=self._assumptions,
-                    status=status,
-                    notifier=self._notifier,
-                    signal_recorder=self._strategy_engine.record_decision,
+                any_engine = True
+                engine_key = (kind, product_id)
+                status = self._statuses.setdefault(engine_key, PaperStatus())
+                if kind == "paper" and primary_status is None:
+                    primary_status = status
+                engine = self._engines.get(engine_key)
+                if engine is None or engine.config.config_hash() != config.config_hash():
+                    # New/changed strategy for this slot: discard its
+                    # in-memory window and rebuild. Positions and cash
+                    # persist per account in the database.
+                    engine = PaperTradingEngine(
+                        self._database,
+                        self._adapter,
+                        product_id=config.product_id,
+                        timeframe=config.timeframe,
+                        config=config,
+                        account_kind=kind,
+                        assumptions=self._assumptions,
+                        status=status,
+                        notifier=self._notifier,
+                        signal_recorder=self._strategy_engine.record_decision,
+                    )
+                    engine.recover()
+                    self._engines[engine_key] = engine
+                    self.status.details["last_config_change"] = (
+                        f"{kind}:{product_id} strategy config "
+                        f"{config.config_hash()[:12]}… active"
+                    )
+                result = engine.process_once(
+                    now=self._now_provider() if self._now_provider else None
                 )
-                engine.recover()
-                self._engines[product_id] = engine
-                self.status.details["last_config_change"] = (
-                    f"{product_id} strategy config {config.config_hash()[:12]}… active"
-                )
-            result = engine.process_once(
-                now=self._now_provider() if self._now_provider else None
-            )
-            if result:
-                results[product_id] = result
+                if result:
+                    label = product_id if kind == "paper" else f"{kind}:{product_id}"
+                    results[label] = result
 
-        # Primary alias for legacy callers/tests (first configured product).
+        # Primary alias for legacy callers/tests (first EMA-configured product).
         self._engine = next(
-            (self._engines[p] for p in self._products if p in self._engines), None
+            (
+                self._engines[("paper", p)]
+                for p in self._products
+                if ("paper", p) in self._engines
+            ),
+            None,
         )
+        if primary_status is None and self._statuses:
+            primary_status = next(iter(self._statuses.values()))
         if not any_engine:
             self.status.running = False
             return None
@@ -216,7 +243,13 @@ class PaperLoopRunner:
         self.status.processed_candles = primary.processed_candles
         self.status.mode = primary.mode
         cash = dec(primary.cash)
-        equities = [dec(s.equity) for s in self._statuses.values() if s.equity]
+        # Legacy aggregate covers the EMA ('paper') account only; the
+        # Donchian account reports separately under details["accounts"].
+        equities = [
+            dec(s.equity)
+            for (kind, _pid), s in self._statuses.items()
+            if kind == "paper" and s.equity
+        ]
         if equities:
             total = sum(equities, start=Decimal(0)) - cash * (len(equities) - 1)
             self.status.equity = str(total)
@@ -227,8 +260,8 @@ class PaperLoopRunner:
                 self.status.session_pnl = primary.session_pnl
         for key, value in primary.details.items():
             self.status.details[key] = value
-        self.status.details["by_product"] = {
-            pid: {
+        def product_summary(s: PaperStatus) -> dict[str, object]:
+            return {
                 "position_size": s.position_size,
                 "position_side": s.position_side,
                 "equity": s.equity,
@@ -237,5 +270,28 @@ class PaperLoopRunner:
                 "pending": s.pending,
                 "last_processed_candle": s.last_processed_candle,
             }
-            for pid, s in self._statuses.items()
+
+        self.status.details["by_product"] = {
+            pid: product_summary(s)
+            for (kind, pid), s in self._statuses.items()
+            if kind == "paper"
+        }
+        self.status.details["accounts"] = {
+            kind: {
+                "cash": next(
+                    (
+                        s.cash
+                        for (k, _p), s in self._statuses.items()
+                        if k == kind
+                    ),
+                    None,
+                ),
+                "by_product": {
+                    pid: product_summary(s)
+                    for (k, pid), s in self._statuses.items()
+                    if k == kind
+                },
+            }
+            for kind, _strategy in _ACCOUNT_STRATEGIES
+            if any(k == kind for k, _p in self._statuses)
         }

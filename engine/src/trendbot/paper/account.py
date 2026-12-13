@@ -30,45 +30,60 @@ class ResetNotConfirmedError(RuntimeError):
 
 
 class PaperAccount:
-    """The simulated trading account."""
+    """A simulated trading account (Sprint 27: scoped by account kind).
 
-    def __init__(self, database: Database) -> None:
+    Kind ``"paper"`` is the legacy EMA account and keeps the original
+    ``paper_*`` settings keys/snapshot kind byte-for-byte; other kinds
+    (``"donchian"``) use ``<kind>_cash`` etc. and snapshot rows under
+    their own kind, so accounts never share cash.
+    """
+
+    def __init__(self, database: Database, account_kind: str = PAPER_ACCOUNT_KIND) -> None:
         self._db = database
         self._settings = SettingsRepository(database)
+        self._kind = account_kind
+        prefix = "paper" if account_kind == PAPER_ACCOUNT_KIND else account_kind
+        self._cash_key = f"{prefix}_cash"
+        self._session_key = f"{prefix}_session_started_at"
+        self._starting_key = f"{prefix}_starting_balance"
+
+    @property
+    def account_kind(self) -> str:
+        return self._kind
 
     def ensure_session(
         self, starting_quote: Decimal = DEFAULT_STARTING_QUOTE, *, now: datetime | None = None
     ) -> bool:
         """Start a paper session if none exists. Returns True when created."""
         moment = now or datetime.now(UTC)
-        if self._settings.get(SESSION_START_KEY) is not None:
+        if self._settings.get(self._session_key) is not None:
             return False
-        if self._settings.get(CASH_KEY) is None:
-            self._settings.set(CASH_KEY, str(starting_quote))
-            self._settings.set(STARTING_BALANCE_KEY, str(starting_quote))
+        if self._settings.get(self._cash_key) is None:
+            self._settings.set(self._cash_key, str(starting_quote))
+            self._settings.set(self._starting_key, str(starting_quote))
             self._snapshot(moment, starting_quote, note="session_start")
-        self._settings.set(SESSION_START_KEY, moment.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self._settings.set(self._session_key, moment.strftime("%Y-%m-%dT%H:%M:%SZ"))
         return True
 
     def cash(self) -> Decimal:
-        raw = self._settings.get(CASH_KEY)
+        raw = self._settings.get(self._cash_key)
         return Decimal(raw) if raw else DEFAULT_STARTING_QUOTE
 
     def starting_balance(self) -> Decimal:
-        raw = self._settings.get(STARTING_BALANCE_KEY)
+        raw = self._settings.get(self._starting_key)
         return Decimal(raw) if raw else DEFAULT_STARTING_QUOTE
 
     def session_started_at(self) -> str | None:
-        return self._settings.get(SESSION_START_KEY)
+        return self._settings.get(self._session_key)
 
     def apply_entry(self, notional: Decimal, fee: Decimal, *, now: datetime | None = None) -> None:
         cash = self.cash() - notional - fee
-        self._settings.set(CASH_KEY, str(cash))
+        self._settings.set(self._cash_key, str(cash))
         self._snapshot(now or datetime.now(UTC), cash, note="entry")
 
     def apply_exit(self, proceeds: Decimal, fee: Decimal, *, now: datetime | None = None) -> None:
         cash = self.cash() + proceeds - fee
-        self._settings.set(CASH_KEY, str(cash))
+        self._settings.set(self._cash_key, str(cash))
         self._snapshot(now or datetime.now(UTC), cash, note="exit")
 
     def record_equity(self, equity: Decimal, *, now: datetime | None = None) -> None:
@@ -78,7 +93,7 @@ class PaperAccount:
         with self._db.session() as session:
             rows = session.scalars(
                 select(BalanceSnapshot)
-                .where(BalanceSnapshot.account_kind == PAPER_ACCOUNT_KIND)
+                .where(BalanceSnapshot.account_kind == self._kind)
                 .order_by(BalanceSnapshot.captured_at.desc(), BalanceSnapshot.id.desc())
                 .limit(limit)
             ).all()
@@ -93,18 +108,18 @@ class PaperAccount:
             )
         with self._db.session() as session:
             session.execute(
-                delete(BalanceSnapshot).where(BalanceSnapshot.account_kind == PAPER_ACCOUNT_KIND)
+                delete(BalanceSnapshot).where(BalanceSnapshot.account_kind == self._kind)
             )
-        self._settings.set(CASH_KEY, str(DEFAULT_STARTING_QUOTE))
-        self._settings.set(STARTING_BALANCE_KEY, str(DEFAULT_STARTING_QUOTE))
-        self._settings.set(SESSION_START_KEY, datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self._settings.set(self._cash_key, str(DEFAULT_STARTING_QUOTE))
+        self._settings.set(self._starting_key, str(DEFAULT_STARTING_QUOTE))
+        self._settings.set(self._session_key, datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
         self._snapshot(datetime.now(UTC), DEFAULT_STARTING_QUOTE, note="reset")
 
     def export_state(self) -> dict[str, object]:
         """JSON-safe paper state for export (no secrets by construction)."""
         snapshots = [self._snapshot_dict(row) for row in self.snapshots(limit=200)]
         return {
-            "account_kind": PAPER_ACCOUNT_KIND,
+            "account_kind": self._kind,
             "cash": str(self.cash()),
             "starting_balance": str(self.starting_balance()),
             "session_started_at": self.session_started_at(),
@@ -115,7 +130,7 @@ class PaperAccount:
         with self._db.session() as session:
             session.add(
                 BalanceSnapshot(
-                    account_kind=PAPER_ACCOUNT_KIND,
+                    account_kind=self._kind,
                     currency="USD",
                     available=equity,
                     hold=Decimal(0),

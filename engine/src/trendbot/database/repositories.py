@@ -662,18 +662,28 @@ class PositionRepository:
     def __init__(self, database: Database) -> None:
         self._db = database
 
-    def apply_fill(self, fill: Fill) -> Position:
+    def apply_fill(self, fill: Fill, account_kind: str = "paper") -> Position:
         """Apply one confirmed fill to the position snapshot.
 
         BUY fills accumulate; SELL fills reduce (never below zero). The
-        average entry price updates only on accumulations.
+        average entry price updates only on accumulations. Sprint 27:
+        ``account_kind`` scopes the row ('paper' default preserves all
+        existing callers; Donchian paper passes 'donchian').
         """
         with self._db.session() as session:
             row = session.scalars(
-                select(Position).where(Position.product_id == fill.product_id)
+                select(Position).where(
+                    Position.product_id == fill.product_id,
+                    Position.account_kind == account_kind,
+                )
             ).first()
             if row is None:
-                row = Position(product_id=fill.product_id, side="flat", size=Decimal(0))
+                row = Position(
+                    product_id=fill.product_id,
+                    account_kind=account_kind,
+                    side="flat",
+                    size=Decimal(0),
+                )
                 session.add(row)
             if fill.side.value == "buy":
                 previous = row.size or Decimal(0)
@@ -694,15 +704,22 @@ class PositionRepository:
             session.flush()
             return row
 
-    def get(self, product_id: str) -> Position | None:
+    def get(self, product_id: str, account_kind: str = "paper") -> Position | None:
         with self._db.session() as session:
             return session.scalars(
-                select(Position).where(Position.product_id == product_id)
+                select(Position).where(
+                    Position.product_id == product_id,
+                    Position.account_kind == account_kind,
+                )
             ).first()
 
-    def open_positions(self) -> list[Position]:
+    def open_positions(self, account_kind: str = "paper") -> list[Position]:
         with self._db.session() as session:
-            rows = list(session.scalars(select(Position)).all())
+            rows = list(
+                session.scalars(
+                    select(Position).where(Position.account_kind == account_kind)
+                )
+            )
         return [row for row in rows if (row.size or Decimal(0)) > 0]
 
 

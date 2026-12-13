@@ -18,10 +18,15 @@ from trendbot.database.session import Database
 
 
 class DailyLedger:
-    """Persists the daily equity baseline and current drawdown."""
+    """Persists the daily equity baseline and current drawdown.
 
-    def __init__(self, database: Database) -> None:
+    Sprint 27: scoped by paper account kind ('paper' default preserves
+    existing callers including the live submit flow).
+    """
+
+    def __init__(self, database: Database, account_kind: str = "paper") -> None:
         self._db = database
+        self._account_kind = account_kind
 
     @staticmethod
     def _day(now: datetime) -> str:
@@ -39,11 +44,15 @@ class DailyLedger:
         day = self._day(moment)
         with self._db.session() as session:
             row = session.scalars(
-                select(DailyAccounting).where(DailyAccounting.day == day)
+                select(DailyAccounting).where(
+                    DailyAccounting.day == day,
+                    DailyAccounting.account_kind == self._account_kind,
+                )
             ).first()
             if row is None:
                 row = DailyAccounting(
                     day=day,
+                    account_kind=self._account_kind,
                     baseline_equity=equity,
                     external_flows=external_flows or Decimal(0),
                     flagged=external_flows not in (None, Decimal(0)),
@@ -66,7 +75,10 @@ class DailyLedger:
         day = self._day(now or datetime.now(UTC))
         with self._db.session() as session:
             row = session.scalars(
-                select(DailyAccounting).where(DailyAccounting.day == day)
+                select(DailyAccounting).where(
+                    DailyAccounting.day == day,
+                    DailyAccounting.account_kind == self._account_kind,
+                )
             ).first()
         if row is None or row.baseline_equity is None:
             return Decimal(0)
@@ -76,7 +88,10 @@ class DailyLedger:
         day = self._day(now or datetime.now(UTC))
         with self._db.session() as session:
             row = session.scalars(
-                select(DailyAccounting).where(DailyAccounting.day == day)
+                select(DailyAccounting).where(
+                    DailyAccounting.day == day,
+                    DailyAccounting.account_kind == self._account_kind,
+                )
             ).first()
         return None if row is None else row.baseline_equity
 

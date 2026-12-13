@@ -37,14 +37,19 @@ export interface StrategyConfigView {
   config?: {
     product_id: string;
     timeframe: string;
-    fast_ema_period: number;
-    slow_ema_period: number;
-    rsi_period: number;
-    rsi_entry_ceiling: number;
-    rsi_exit_floor: number | null;
+    strategy_name?: string;
+    // EMA baseline fields (absent on Donchian configs):
+    fast_ema_period?: number;
+    slow_ema_period?: number;
+    rsi_period?: number;
+    rsi_entry_ceiling?: number;
+    rsi_exit_floor?: number | null;
     entry_window_candles?: number;
     atr_period?: number;
     stop_atr_multiple?: number | null;
+    // Donchian breakout fields (absent on EMA configs):
+    entry_lookback?: number;
+    exit_lookback?: number;
     config_hash: string;
   };
   recent_signals?: Array<{
@@ -100,7 +105,10 @@ export interface DesktopApi {
   testCoinbase(): Promise<EngineResponse | null>;
   disconnectCoinbase(): Promise<EngineResponse | null>;
   getMarketDataStatus(): Promise<EngineResponse | null>;
-  getStrategyCurrent(productId?: string): Promise<EngineResponse | null>;
+  getStrategyCurrent(
+    productId?: string,
+    strategyName?: string,
+  ): Promise<EngineResponse | null>;
   saveStrategyConfig(payload: Record<string, unknown>): Promise<EngineResponse | null>;
   evaluateStrategy(payload: Record<string, unknown>): Promise<EngineResponse | null>;
   runBacktest(payload: Record<string, unknown>): Promise<EngineResponse | null>;

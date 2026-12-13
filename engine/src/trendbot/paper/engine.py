@@ -38,7 +38,14 @@ from trendbot.paper.account import PaperAccount
 from trendbot.risk.daily import DailyLedger
 from trendbot.risk.manager import RiskContext, RiskManager
 from trendbot.risk.sizing import size_entry
-from trendbot.strategies.config import STRATEGY_NAME, EmaRsiConfig, StrategyConfigError
+from trendbot.strategies.config import (
+    DONCHIAN_STRATEGY_NAME,
+    STRATEGY_NAME,
+    DonchianConfig,
+    EmaRsiConfig,
+    StrategyConfig,
+    StrategyConfigError,
+)
 from trendbot.strategies.decisions import (
     FLAT_POSITION,
     SignalType,
@@ -106,7 +113,8 @@ class PaperTradingEngine:
         *,
         product_id: str = "BTC-USD",
         timeframe: str = "1h",
-        config: EmaRsiConfig | None = None,
+        config: StrategyConfig | None = None,
+        account_kind: str = "paper",
         assumptions: FeeAssumptions | None = None,
         starting_quote: Decimal = Decimal("1000"),
         position_size_quote: Decimal | None = None,
@@ -143,14 +151,22 @@ class PaperTradingEngine:
         self._notifier = notifier
         self._signal_recorder = signal_recorder
 
-        self.strategy = get_strategy(STRATEGY_NAME)
+        # Sprint 27: strategy follows the config type (EMA baseline or
+        # Donchian), and all account state is scoped by account_kind so
+        # the Donchian paper account runs fully separate from EMA.
+        self.account_kind = account_kind
+        self.strategy = get_strategy(
+            DONCHIAN_STRATEGY_NAME
+            if isinstance(self.config, DonchianConfig)
+            else STRATEGY_NAME
+        )
         self.risk = RiskManager()
-        self.account = PaperAccount(database)
+        self.account = PaperAccount(database, account_kind)
         self.controller = TradingController(database)
         self.candles = CandleRepository(database)
         self.positions = PositionRepository(database)
         self.intents = IntentService(database)
-        self.ledger = DailyLedger(database)
+        self.ledger = DailyLedger(database, account_kind)
 
         self._last_processed: datetime | None = None
         self._consecutive_rejections = 0
@@ -242,7 +258,7 @@ class PaperTradingEngine:
         cash = self.account.cash()
         self.status.cash = str(cash)
         self.status.position_size = str(size)
-        position = self.positions.get(self.product_id)
+        position = self.positions.get(self.product_id, self.account_kind)
         self.status.position_side = (
             (position.side or "flat") if position and size else "flat"
         )
@@ -451,7 +467,7 @@ class PaperTradingEngine:
         prior session's was deduped (correctly), yet cash still moved,
         double-counting equity. Cash must only move when the fill applied.
         """
-        if apply_fill_idempotent(self._db, fill):
+        if apply_fill_idempotent(self._db, fill, self.account_kind):
             self.intents.intents().mark(intent_id, FILLED)
             return True
         self.status.details["last_fill_error"] = (
@@ -714,7 +730,10 @@ class PaperTradingEngine:
         # including the fee — never a bare fixed notional debited
         # notional+fee at fill.
         exposure_now = sum(
-            ((p.size or Decimal(0)) * price for p in self.positions.open_positions()),
+            (
+                (p.size or Decimal(0)) * price
+                for p in self.positions.open_positions(self.account_kind)
+            ),
             start=Decimal(0),
         )
         # Sprint 20: resting-limit entries will pay the maker rate, so
@@ -753,10 +772,13 @@ class PaperTradingEngine:
             price=price,
         )
         self._pending_intent_id = intent.client_order_id
-        position = self.positions.get(self.product_id)
+        position = self.positions.get(self.product_id, self.account_kind)
         position_quote = (position.size or Decimal(0)) * price if position else Decimal(0)
         exposure = sum(
-            ((p.size or Decimal(0)) * price for p in self.positions.open_positions()),
+            (
+                (p.size or Decimal(0)) * price
+                for p in self.positions.open_positions(self.account_kind)
+            ),
             start=Decimal(0),
         )
         stale = self._is_stale(candle, moment)
@@ -770,7 +792,7 @@ class PaperTradingEngine:
             current_position_quote=position_quote,
             total_exposure_quote=exposure,
             open_orders_count=self._open_orders_count(),
-            open_positions_count=len(self.positions.open_positions()),
+            open_positions_count=len(self.positions.open_positions(self.account_kind)),
             cash_available=cash,
             daily_drawdown_pct=self.ledger.drawdown_pct(cash + exposure, now=moment),
             stale_data=stale,
@@ -795,11 +817,11 @@ class PaperTradingEngine:
         return age > self.stale_after_seconds
 
     def _position_size(self) -> Decimal:
-        position = self.positions.get(self.product_id)
+        position = self.positions.get(self.product_id, self.account_kind)
         return (position.size or Decimal(0)) if position else Decimal(0)
 
     def _position(self) -> StrategyPosition:
-        position = self.positions.get(self.product_id)
+        position = self.positions.get(self.product_id, self.account_kind)
         if position is None or (position.size or Decimal(0)) == 0:
             return FLAT_POSITION
         return StrategyPosition(

@@ -13,7 +13,6 @@ config changes apply at the next completed-candle evaluation.
 
 from __future__ import annotations
 
-from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
@@ -25,7 +24,14 @@ from trendbot.database.repositories import (
 from trendbot.database.session import Database
 from trendbot.market_data.granularity import granularity_for_timeframe, granularity_seconds
 from trendbot.strategies.base import Strategy
-from trendbot.strategies.config import STRATEGY_NAME, EmaRsiConfig, StrategyConfigError
+from trendbot.strategies.config import (
+    DONCHIAN_STRATEGY_NAME,
+    STRATEGY_NAME,
+    DonchianConfig,
+    EmaRsiConfig,
+    StrategyConfig,
+    StrategyConfigError,
+)
 from trendbot.strategies.decisions import FLAT_POSITION, SignalType, StrategyDecision
 from trendbot.strategies.registry import get_strategy
 
@@ -56,6 +62,9 @@ class StrategyEngine:
         entry_window_candles: int = 4,
         atr_period: int = 14,
         stop_atr_multiple: float | None = None,
+        strategy_name: str = STRATEGY_NAME,
+        entry_lookback: int = 20,
+        exit_lookback: int = 10,
     ) -> dict[str, object]:
         """Validate and store a new active config version (plain errors on failure)."""
         # Audit D-2: the active config drives live paper evaluation, whose
@@ -70,35 +79,54 @@ class StrategyEngine:
                 "derived live. Choose 5m, 15m, 1h, 4h, or 1d. "
                 "(1m remains available for backtests over imported history.)"
             )
-        config = EmaRsiConfig(
-            product_id=product_id,
-            timeframe=timeframe,
-            fast_ema_period=fast_ema_period,
-            slow_ema_period=slow_ema_period,
-            rsi_period=rsi_period,
-            rsi_entry_ceiling=rsi_entry_ceiling,
-            rsi_exit_floor=rsi_exit_floor,
-            entry_window_candles=entry_window_candles,
-            atr_period=atr_period,
-            stop_atr_multiple=stop_atr_multiple,
-        )
+        # Sprint 27: build the config class matching the requested
+        # strategy (EMA baseline default; Donchian breakout optional).
+        built: StrategyConfig
+        if strategy_name == DONCHIAN_STRATEGY_NAME:
+            built = DonchianConfig(
+                product_id=product_id,
+                timeframe=timeframe,
+                entry_lookback=entry_lookback,
+                exit_lookback=exit_lookback,
+            )
+        elif strategy_name == STRATEGY_NAME:
+            built = EmaRsiConfig(
+                product_id=product_id,
+                timeframe=timeframe,
+                fast_ema_period=fast_ema_period,
+                slow_ema_period=slow_ema_period,
+                rsi_period=rsi_period,
+                rsi_entry_ceiling=rsi_entry_ceiling,
+                rsi_exit_floor=rsi_exit_floor,
+                entry_window_candles=entry_window_candles,
+                atr_period=atr_period,
+                stop_atr_multiple=stop_atr_multiple,
+            )
+        else:
+            raise StrategyConfigError(
+                f"Unknown strategy {strategy_name!r}. "
+                f"Available strategies: {STRATEGY_NAME}, {DONCHIAN_STRATEGY_NAME}."
+            )
+        config = built
         config.require_valid()
-        strategy = self._strategy()
+        strategy = self._strategy(strategy_name)
         strategy.validate_config(config)
         row = self._configs.save_active(
-            name=STRATEGY_NAME,
-            config_json=asdict(config),
+            name=strategy_name,
+            config_json=config.to_dict(),
             config_hash=config.config_hash(),
         )
         return {
             "status": "saved",
-            "name": STRATEGY_NAME,
+            "name": strategy_name,
             "version": row.version,
             "config_hash": row.config_hash,
-            "config": asdict(config),
+            "config": config.to_dict(),
         }
 
-    def current_config(self, product_id: str | None = None) -> EmaRsiConfig | None:
+    def current_config(
+        self, product_id: str | None = None, strategy_name: str = STRATEGY_NAME
+    ) -> StrategyConfig | None:
         """The active configuration for ``product_id`` (Sprint 21), or None.
 
         Without a product, returns the primary config: BTC-USD's active
@@ -106,15 +134,15 @@ class StrategyEngine:
         (legacy single-product behavior).
         """
         if product_id is not None:
-            row = self._configs.get_active(STRATEGY_NAME, product_id)
-            return self._config_from_row(row.config_json) if row is not None else None
-        btc = self.current_config("BTC-USD")
+            row = self._configs.get_active(strategy_name, product_id)
+            return self._config_from_row(row.name, row.config_json) if row is not None else None
+        btc = self.current_config("BTC-USD", strategy_name)
         if btc is not None:
             return btc
-        row = self._configs.get_active(STRATEGY_NAME)
+        row = self._configs.get_active(strategy_name)
         if row is None:
             return None
-        return self._config_from_row(row.config_json)
+        return self._config_from_row(row.name, row.config_json)
 
     def record_decision(self, decision: StrategyDecision) -> None:
         """Persist one decision made outside the manual evaluate endpoint.
@@ -124,16 +152,18 @@ class StrategyEngine:
         repository). The config row is resolved by the decision's hash; a
         missing row is saved as the active config, mirroring ``evaluate``.
         """
-        # Resolve against the decision's own product (Sprint 21): each
-        # product has its own active config row.
-        config = self.current_config(decision.product_id)
+        # Resolve against the decision's own product+strategy (Sprint 21/27):
+        # each product/strategy has its own active config row.
+        config = self.current_config(decision.product_id, decision.strategy_name)
         if config is None or decision.config_hash != config.config_hash():
             return  # decision made under a different config; don't mislabel it
-        config_row = self._configs.get_by_hash(STRATEGY_NAME, decision.config_hash)
+        config_row = self._configs.get_by_hash(
+            decision.strategy_name, decision.config_hash
+        )
         if config_row is None:
             config_row = self._configs.save_active(
-                name=STRATEGY_NAME,
-                config_json=asdict(config),
+                name=decision.strategy_name,
+                config_json=config.to_dict(),
                 config_hash=decision.config_hash,
             )
         self._signals.record(decision, strategy_config_id=config_row.id)
@@ -189,7 +219,7 @@ class StrategyEngine:
         if config_row is None:
             config_row = self._configs.save_active(
                 name=STRATEGY_NAME,
-                config_json=asdict(config),
+                config_json=config.to_dict(),
                 config_hash=decision.config_hash,
             )
         self._signals.record(decision, strategy_config_id=config_row.id)
@@ -212,11 +242,18 @@ class StrategyEngine:
             for row in rows
         ]
 
-    def _strategy(self) -> Strategy:
-        return get_strategy(STRATEGY_NAME)
+    def _strategy(self, name: str = STRATEGY_NAME) -> Strategy:
+        return get_strategy(name)
 
     @staticmethod
-    def _config_from_row(config_json: dict[str, object]) -> EmaRsiConfig:
+    def _config_from_row(name: str, config_json: dict[str, object]) -> StrategyConfig:
+        if name == DONCHIAN_STRATEGY_NAME:
+            return DonchianConfig(
+                product_id=cast(str, config_json["product_id"]),
+                timeframe=cast(str, config_json["timeframe"]),
+                entry_lookback=cast(int, config_json.get("entry_lookback", 20)),
+                exit_lookback=cast(int, config_json.get("exit_lookback", 10)),
+            )
         return EmaRsiConfig(
             product_id=cast(str, config_json["product_id"]),
             timeframe=cast(str, config_json["timeframe"]),
@@ -254,7 +291,7 @@ class StrategyEngine:
 
     @staticmethod
     def _no_data_decision(
-        strategy: Strategy, config: EmaRsiConfig, product_id: str, timeframe: str
+        strategy: Strategy, config: StrategyConfig, product_id: str, timeframe: str
     ) -> StrategyDecision:
         return StrategyDecision(
             product_id=product_id,

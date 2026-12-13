@@ -21,10 +21,18 @@ class CredentialRequest(BaseModel):
 
 
 class StrategyConfigRequest(BaseModel):
-    """Baseline strategy parameters (baseline defaults; not recommendations)."""
+    """Strategy parameters (baseline defaults; not recommendations).
+
+    ``strategy_name`` selects baseline (ema_rsi_baseline, default) or the
+    Donchian breakout (donchian_breakout, Sprint 27); irrelevant fields
+    for the chosen strategy are ignored.
+    """
 
     product_id: str = Field(description="Product the strategy instance evaluates, e.g. BTC-USD")
     timeframe: str = Field(description="Decision timeframe, e.g. 1h")
+    strategy_name: str = Field(default="ema_rsi_baseline")
+    entry_lookback: int = Field(default=20, ge=5, le=200)
+    exit_lookback: int = Field(default=10, ge=2, le=100)
     fast_ema_period: int = Field(default=20, ge=2, le=400)
     slow_ema_period: int = Field(default=50, ge=2, le=400)
     rsi_period: int = Field(default=14, ge=2, le=200)
@@ -68,7 +76,13 @@ class BacktestRunRequest(BaseModel):
 
 
 class PaperResetRequest(BaseModel):
-    """Resetting the paper account wipes simulated history — confirm required."""
+    """Resetting a paper account wipes simulated history — confirm required.
+
+    ``account_kind`` selects the account ("paper" EMA default, or
+    "donchian" Sprint 27); the other account is untouched.
+    """
+
+    account_kind: str = Field(default="paper")
 
     confirm: bool = Field(default=False, description="Must be true to actually reset.")
 

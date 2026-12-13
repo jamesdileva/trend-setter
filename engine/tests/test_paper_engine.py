@@ -592,6 +592,68 @@ class TestCrossRestartFillIdentity:
         assert "duplicate" in engine.status.details["last_fill_error"]
 
 
+class TestDonchianAccount:
+    """Sprint 27: Donchian paper engine trades on its OWN account —
+    EMA cash/positions in the same DB stay untouched."""
+
+    @staticmethod
+    def candle(index: int, close_price: int, open_price: int | None = None) -> Candle:
+        open_ = Decimal(open_price if open_price is not None else close_price)
+        close = Decimal(close_price)
+        return Candle(
+            product_id="BTC-USD",
+            granularity="ONE_HOUR",
+            start_time=START + index * HOURLY,
+            open=open_,
+            high=max(open_, close) + 1,
+            low=min(open_, close) - 1,
+            close=close,
+            volume=Decimal(1),
+        )
+
+    def test_donchian_round_trip_isolated_from_ema_account(self, db, adapter):
+        from trendbot.strategies.config import DonchianConfig
+
+        engine = PaperTradingEngine(
+            db,
+            adapter,
+            config=DonchianConfig(product_id="BTC-USD", timeframe="1h"),
+            account_kind="donchian",
+            assumptions=FeeAssumptions(fee_bps=100.0, slippage_bps=0.0),
+            poll_seconds=0.0,
+        )
+        flats = [self.candle(i, 100) for i in range(20)]
+        engine._window = flats
+        engine._last_processed = START + 19 * HOURLY
+        # Breakout: close 110 above prior-20 high (101) → BUY pending.
+        engine._process_candle(self.candle(20, 110), START + 21 * HOURLY)
+        assert engine._pending is not None and engine._pending.value == "buy"
+        # Fill at next open 110 (market model): 500 notional, 1% fee.
+        engine._process_candle(
+            self.candle(21, 110, open_price=110), START + 22 * HOURLY
+        )
+        donchian_cash = PaperAccount(db, "donchian").cash()
+        ema_cash = PaperAccount(db).cash()
+        assert donchian_cash == pytest.approx(Decimal("495"), abs=Decimal("0.01"))
+        assert ema_cash == Decimal("1000")  # untouched
+        don_pos = PositionRepository(db).get("BTC-USD", "donchian")
+        ema_pos = PositionRepository(db).get("BTC-USD")
+        assert don_pos is not None and don_pos.size > 0
+        assert ema_pos is None or (ema_pos.size or Decimal(0)) == 0
+        # Breakdown: close 90 below prior-10 low (99) → exit pending, fills.
+        engine._process_candle(self.candle(22, 90), START + 23 * HOURLY)
+        engine._process_candle(
+            self.candle(23, 90, open_price=90), START + 24 * HOURLY
+        )
+        assert engine._position_size() == Decimal(0)
+        # 495 + proceeds (size x 90 x 0.99)
+        expected = donchian_cash + don_pos.size * Decimal(90) * Decimal("0.99")
+        assert PaperAccount(db, "donchian").cash() == pytest.approx(
+            expected, abs=Decimal("0.01")
+        )
+        assert PaperAccount(db).cash() == Decimal("1000")
+
+
 class TestSprint19PercentSizing:
     def test_entry_size_scales_with_equity(self, db, adapter):
         # $400 cash ⇒ 50% of equity = $200 notional ⇒ 1.0 unit at 200,

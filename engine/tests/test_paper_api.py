@@ -41,6 +41,14 @@ class TestPaperEndpoints:
             by_product = {p["product_id"]: p for p in status["positions"]}
             assert set(by_product) == {"BTC-USD", "ETH-USD"}
             assert by_product["ETH-USD"]["side"] == "flat"
+            # Sprint 27: both paper accounts reported side-by-side.
+            accounts = status["accounts"]
+            assert accounts["ema"]["cash"] == "1000"
+            assert accounts["donchian"]["cash"] == "1000"
+            donchian_by_product = {
+                p["product_id"]: p for p in accounts["donchian"]["positions"]
+            }
+            assert donchian_by_product["BTC-USD"]["side"] == "flat"
             # Paper balances are never presented as exchange balances.
             assert "exchange" not in status["warning"].lower().replace("never", "")
 

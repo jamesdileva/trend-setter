@@ -19,6 +19,10 @@ interface PaperStatus {
   session_started_at: string | null;
   position: PaperPosition;
   positions?: PaperPosition[];
+  accounts?: {
+    ema?: { cash: string; starting_balance: string; positions: PaperPosition[] };
+    donchian?: { cash: string; starting_balance: string; positions: PaperPosition[] };
+  };
 }
 
 const MODE_LABELS: Record<string, string> = {
@@ -140,10 +144,43 @@ export function PaperCard() {
         >
           Emergency stop
         </button>
-        <button type="button" onClick={() => void act("/paper/reset")} disabled={busy}>
+        <button
+          type="button"
+          onClick={() => void act("/paper/reset", { confirm: true })}
+          disabled={busy}
+        >
           Reset paper account
         </button>
       </div>
+
+      {status?.accounts?.donchian && (
+        <div className="decision">
+          <p className="meta">
+            <b>Donchian paper account</b> (separate simulated funds) — cash:{" "}
+            <b>{status.accounts.donchian.cash}</b>
+          </p>
+          {status.accounts.donchian.positions.map((pos) => (
+            <MetricRow
+              key={pos.product_id}
+              label={`Donchian position (${pos.product_id})`}
+              value={`${pos.side} ${pos.size}${
+                pos.average_entry_price ? ` @ avg ${pos.average_entry_price}` : ""
+              }`}
+            />
+          ))}
+          <div className="controls">
+            <button
+              type="button"
+              onClick={() =>
+                void act("/paper/reset", { confirm: true, account_kind: "donchian" })
+              }
+              disabled={busy}
+            >
+              Reset Donchian account
+            </button>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

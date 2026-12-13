@@ -19,8 +19,8 @@ const api = {
   testCoinbase: () => ipcRenderer.invoke("coinbase:test"),
   disconnectCoinbase: () => ipcRenderer.invoke("coinbase:disconnect"),
   getMarketDataStatus: () => ipcRenderer.invoke("market-data:get-status"),
-  getStrategyCurrent: (productId?: string) =>
-    ipcRenderer.invoke("strategy:get-current", { productId }),
+  getStrategyCurrent: (productId?: string, strategyName?: string) =>
+    ipcRenderer.invoke("strategy:get-current", { productId, strategyName }),
   saveStrategyConfig: (payload: Record<string, unknown>) =>
     ipcRenderer.invoke("strategy:save-config", payload),
   evaluateStrategy: (payload: Record<string, unknown>) =>

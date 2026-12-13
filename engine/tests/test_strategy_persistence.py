@@ -150,6 +150,28 @@ class TestPerProductConfigs:
         engine.set_config(product_id="BTC-USD", timeframe="1h")
         assert engine.current_config("ETH-USD") is None
 
+    def test_donchian_config_coexists_with_ema_config(self, db):
+        # Sprint 27: Donchian saved under its own strategy name; EMA
+        # primary resolution unchanged.
+        from trendbot.strategies.config import DonchianConfig
+
+        engine = StrategyEngine(db)
+        engine.set_config(product_id="BTC-USD", timeframe="1d", rsi_entry_ceiling=99.0)
+        saved = engine.set_config(
+            product_id="BTC-USD",
+            timeframe="1d",
+            strategy_name="donchian_breakout",
+            entry_lookback=55,
+            exit_lookback=20,
+        )
+        assert saved["name"] == "donchian_breakout"
+        donchian = engine.current_config("BTC-USD", "donchian_breakout")
+        assert isinstance(donchian, DonchianConfig)
+        assert donchian.entry_lookback == 55
+        assert donchian.exit_lookback == 20
+        ema = engine.current_config("BTC-USD")
+        assert ema is not None and ema.rsi_entry_ceiling == 99.0
+
 
 class TestMigration0002:
     def test_signals_table_carries_the_unique_constraint(self, db):
