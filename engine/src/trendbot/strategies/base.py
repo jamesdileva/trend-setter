@@ -57,6 +57,25 @@ class Strategy(ABC):
         """
 
 
+def contiguous_suffix(candles: list[Candle]) -> list[Candle]:
+    """Candles after the last gap (Sprint 29): the newest contiguous run.
+
+    Indicators are computed over this suffix instead of refusing to
+    decide whenever any hole exists in the warm-up window (which, on
+    daily candles, could block decisions for ~250 days per hole).
+    Callers still refuse (`data_gap`) when the suffix itself is shorter
+    than ``required_history``.
+    """
+    if len(candles) < 2:
+        return list(candles)
+    step = timedelta(seconds=granularity_seconds(candles[0].granularity))
+    start = 0
+    for index in range(1, len(candles)):
+        if candles[index].start_time != candles[index - 1].start_time + step:
+            start = index
+    return candles[start:]
+
+
 def find_data_gap(candles: list[Candle]) -> tuple[datetime, datetime] | None:
     """First non-contiguous step in ``candles``, or None when contiguous.
 

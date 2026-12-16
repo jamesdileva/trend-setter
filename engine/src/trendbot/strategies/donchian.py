@@ -23,7 +23,7 @@ from decimal import Decimal
 from typing import ClassVar, TypedDict
 
 from trendbot.market_data.candles import Candle
-from trendbot.strategies.base import Strategy, find_data_gap
+from trendbot.strategies.base import Strategy, contiguous_suffix, find_data_gap
 from trendbot.strategies.config import DonchianConfig, StrategyConfigError
 from trendbot.strategies.decisions import (
     FLAT_POSITION,
@@ -108,9 +108,15 @@ class DonchianStrategy(Strategy):
                 ),
             )
 
-        gap = find_data_gap(candles)
-        if gap is not None:
-            expected, actual = gap
+        # Sprint 29: newest contiguous suffix (see ema_rsi.evaluate).
+        suffix = contiguous_suffix(candles)
+        if len(suffix) < self.required_history(config):
+            gap = find_data_gap(candles)
+            expected, actual = (
+                gap
+                if gap is not None
+                else (candles[0].start_time, candles[-1].start_time)
+            )
             return self._decision(
                 self._base(decision_candle, config, {}),
                 signal=SignalType.HOLD,
@@ -118,10 +124,12 @@ class DonchianStrategy(Strategy):
                 explanation=(
                     f"Candle history for {config.product_id} at {config.timeframe} "
                     f"has a gap (expected a candle at {expected.isoformat()}, found "
-                    f"{actual.isoformat()}). No decision until the series is "
-                    "contiguous again."
+                    f"{actual.isoformat()}). Need {self.required_history(config)} "
+                    f"contiguous candles since the gap to decide; have "
+                    f"{len(suffix)}."
                 ),
             )
+        candles = suffix
 
         entry_level, exit_level = channel_levels(
             candles,

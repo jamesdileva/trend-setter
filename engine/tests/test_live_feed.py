@@ -314,6 +314,40 @@ class TestStatus:
         assert snapshot["last_complete"] == {"BTC-USD@FIVE_MINUTE": "2026-01-01T12:00:00Z"}
         json.dumps(snapshot)  # must be JSON-serializable for the local API
 
+    def test_startup_backfills_from_last_stored_candle(self, db):
+        # Sprint 29 regression: after the app was closed, the offline
+        # period must be backfilled from the DB's last stored candle —
+        # previously the feed only knew in-memory state and requested
+        # just the last ~10 minutes.
+        from decimal import Decimal
+
+        from trendbot.market_data.candles import Candle
+
+        CandleRepository(db).upsert_many(
+            [
+                Candle(
+                    product_id="BTC-USD",
+                    granularity="FIVE_MINUTE",
+                    start_time=T0,
+                    open=Decimal(100),
+                    high=Decimal(101),
+                    low=Decimal(99),
+                    close=Decimal(100),
+                    volume=Decimal(1),
+                    is_complete=True,
+                )
+            ]
+        )
+        transport = ScriptedTransport(
+            [ScriptedConnection([Park()], park_on_empty=True)]
+        )
+        feed, gaps = make_feed(db, transport, stale_after=30.0)
+        asyncio.run(run_for(feed, seconds=0.3))
+
+        assert gaps, "startup should fire a gap backfill from last stored"
+        assert gaps[0][0] == "BTC-USD" and gaps[0][1] == "5m"
+        assert gaps[0][2] == T0 + timedelta(seconds=BUCKET)
+
     def test_feed_status_defaults_are_safe(self):
         snapshot = FeedStatus().snapshot()
         assert snapshot["state"] == "stopped"

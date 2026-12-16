@@ -329,6 +329,17 @@ class TestAuditSprint17:
         assert decision.signal == SignalType.HOLD
         assert decision.reason_code == "data_gap"
 
+    def test_hole_with_long_suffix_evaluates_on_suffix(self):
+        # Sprint 29: a hole deep in the window no longer blocks decisions
+        # when the post-gap suffix meets required_history — the decision
+        # equals evaluating the suffix alone.
+        candles = flat_then(55.0, 200.0, count=200)
+        holed = candles[:10] + candles[11:]
+        decision = EmaRsiStrategy().evaluate(holed, config())
+        assert decision.reason_code != "data_gap"
+        suffix_decision = EmaRsiStrategy().evaluate(candles[11:], config())
+        assert decision == suffix_decision
+
     def test_entry_window_validation_and_hash(self):
         with pytest.raises(StrategyConfigError):
             config(entry_window_candles=0).require_valid()

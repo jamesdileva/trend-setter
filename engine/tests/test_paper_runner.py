@@ -263,11 +263,13 @@ class TestSeedingWithHoles:
         clock["now"] = START + 200 * HOURLY
         runner2.cycle()  # processes the newest candle with the full window
         # The decision is real — no more perpetual insufficient_history.
-        # The window still contains the hole, so the explicit D-1 refusal
-        # (data_gap) replaces the old silent decide-on-gappy-data behavior.
+        # Sprint 29: the window still contains the hole, but evaluation
+        # runs on the post-gap contiguous suffix (117 candles ≥ required),
+        # so the decision is a normal HOLD/no_crossover instead of the
+        # Sprint 17 whole-window data_gap refusal.
         assert runner2.status.last_decision is not None
         assert runner2.status.last_decision_reason != "insufficient_history"
-        assert runner2.status.last_decision_reason == "data_gap"
+        assert runner2.status.last_decision_reason == "no_crossover"
         assert runner2.status.last_processed_candle is not None
 
 

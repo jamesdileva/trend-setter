@@ -127,6 +127,7 @@ class CandleFeed:
         self._connected_at: datetime | None = None
         self._consecutive_failures = 0
         self._gap_keys: set[str] = set()
+        self._startup_gaps_fired = False
         # Single-flight per product: during a reconnect storm each cycle
         # would otherwise schedule another REST backfill (dozens of
         # concurrent rate-limited imports). Overlaps are wasted work — gap
@@ -135,9 +136,25 @@ class CandleFeed:
         # sufficient and protective (Sprint 16 follow-up).
         self._backfill_inflight: set[str] = set()
 
+    def _seed_last_stored(self) -> None:
+        """Seed last-stored buckets from the repository (Sprint 29).
+
+        Without this, a fresh process has no baseline: the offline
+        period (app closed) is never backfilled because gaps are only
+        derived from in-memory state built during this session.
+        """
+        for product_id in self.product_ids:
+            key = (product_id, self.granularity)
+            if key in self._last_stored_start:
+                continue
+            latest = self._repo.latest_complete_start(product_id, self.granularity)
+            if latest is not None:
+                self._last_stored_start[key] = latest
+
     async def run(self) -> None:
         """Run until :meth:`stop`. Reconnects forever with bounded backoff."""
         self.status.state = "connecting"
+        self._seed_last_stored()
         while not self._stop_requested:
             connection: WsConnection | None = None
             try:
@@ -200,6 +217,13 @@ class CandleFeed:
         self.status.connected_since = now
         self.status.last_error = None
         self._connected_at = now
+        # Sprint 29: on the FIRST connect of this process, backfill from
+        # the DB-seeded last-stored candle so periods spent with the app
+        # closed heal automatically. Later reconnects use the disconnect
+        # path's gap firing.
+        if not self._startup_gaps_fired:
+            self._startup_gaps_fired = True
+            self._fire_gaps(now)
 
     def _note_disconnect(self, detail: str) -> None:
         now = datetime.now(UTC)
@@ -257,7 +281,7 @@ class CandleFeed:
             except Exception as exc:  # noqa: BLE001 - backfill failure must not kill the feed
                 self._record_event(
                     "ws_backfill_failed",
-                    f"Backfill failed for {product_id}: {exc}",
+                    f"Backfill failed for {product_id}: {exc or repr(exc)}",
                     dedupe_key=f"{dedupe_key}-failed-{uuid.uuid4().hex[:8]}",
                 )
             finally:

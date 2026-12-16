@@ -9,8 +9,9 @@ Exact semantics (implementation.md §8):
   with its own reason — never a silent drop. With ``entry_window_candles``
   > 1 a cross also remains actionable for that many candles while flat
   and still above the slow EMA (audit S-3: recovers entries missed while
-  the app was off); a non-contiguous candle window yields an explicit
-  ``data_gap`` HOLD (audit D-1);
+  the app was off); indicators run over the newest contiguous suffix,
+  with an explicit ``data_gap`` HOLD only when that suffix is shorter
+  than required history (audit D-1, Sprint 29);
 - exit candidate: bearish cross (RSI is not a condition for exits), or the
   optional RSI exit floor while in a position (disabled by default);
 - duplicate-entry guard: a BUY while already long becomes HOLD;
@@ -26,7 +27,7 @@ from datetime import datetime
 from typing import ClassVar, TypedDict
 
 from trendbot.market_data.candles import Candle
-from trendbot.strategies.base import Strategy, find_data_gap
+from trendbot.strategies.base import Strategy, contiguous_suffix, find_data_gap
 from trendbot.strategies.config import EmaRsiConfig, StrategyConfigError
 from trendbot.strategies.decisions import (
     FLAT_POSITION,
@@ -164,9 +165,17 @@ class EmaRsiStrategy(Strategy):
                 ),
             )
 
-        gap = find_data_gap(candles)
-        if gap is not None:
-            expected, actual = gap
+        # Sprint 29: evaluate on the newest contiguous suffix. A hole
+        # older than the suffix no longer blocks decisions for the whole
+        # warm-up window; only a too-short suffix refuses (data_gap).
+        suffix = contiguous_suffix(candles)
+        if len(suffix) < self.required_history(config):
+            gap = find_data_gap(candles)
+            expected, actual = (
+                gap
+                if gap is not None
+                else (candles[0].start_time, candles[-1].start_time)
+            )
             return self._decision(
                 self._base(decision_candle, config, {}),
                 signal=SignalType.HOLD,
@@ -174,11 +183,13 @@ class EmaRsiStrategy(Strategy):
                 explanation=(
                     f"Candle history for {config.product_id} at {config.timeframe} "
                     f"has a gap (expected a candle at {expected.isoformat()}, found "
-                    f"{actual.isoformat()}). No decision until the series is "
-                    "contiguous again — indicators would otherwise treat missing "
+                    f"{actual.isoformat()}). Need {self.required_history(config)} "
+                    f"contiguous candles since the gap to decide; have "
+                    f"{len(suffix)}. Indicators would otherwise treat missing "
                     "time as single steps."
                 ),
             )
+        candles = suffix
 
         closes = [candle.close for candle in candles]
         fast_series = ema(closes, config.fast_ema_period)

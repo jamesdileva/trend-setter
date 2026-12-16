@@ -104,6 +104,16 @@ class TestBreakoutDecisions:
         assert decision.signal == SignalType.HOLD
         assert decision.reason_code == "data_gap"
 
+    def test_hole_with_long_suffix_evaluates_on_suffix(self):
+        # Sprint 29: post-gap suffix meets required history → decide on it.
+        history = candles([100] * 59 + [130])
+        holed = history[:5] + history[6:]
+        decision = DonchianStrategy().evaluate(holed, config(), position=None)
+        assert decision.reason_code != "data_gap"
+        assert decision == DonchianStrategy().evaluate(
+            history[6:], config(), position=None
+        )
+
 
 class TestValidation:
     def test_exit_channel_must_be_shorter_than_entry(self):
