@@ -278,6 +278,15 @@ class CandleFeed:
         async def run_gap() -> None:
             try:
                 await self._on_gap(product_id, self.timeframe, gap_start, gap_end)  # type: ignore[misc]
+                # Sprint 30: advance last-stored from the DB after a
+                # successful backfill so later ticks don't re-fire the
+                # same range (previously thousands of duplicate gap
+                # events per session).
+                latest = self._repo.latest_complete_start(
+                    product_id, self.granularity
+                )
+                if latest is not None:
+                    self._last_stored_start[(product_id, self.granularity)] = latest
             except Exception as exc:  # noqa: BLE001 - backfill failure must not kill the feed
                 self._record_event(
                     "ws_backfill_failed",

@@ -67,6 +67,21 @@ class TestBackfill:
         assert second is not None and second.imported == 0
         assert CandleRepository(db).count() == 5
 
+    def test_long_range_is_chunked_into_rest_windows(self, db):
+        # Sprint 30: a multi-day startup gap spans several REST windows;
+        # every chunk must import (previously relied on one fetch closure).
+        from trendbot.exchange.coinbase_rest import MAX_CANDLES_PER_REQUEST
+
+        fetch_builder = lambda product_id, timeframe: hourly_fetch  # noqa: E731
+        backfiller = GapBackfiller(db, fetch_builder)
+        hours = MAX_CANDLES_PER_REQUEST + 10
+        summary = asyncio.run(
+            backfiller.backfill("BTC-USD", "1h", START, START + timedelta(hours=hours))
+        )
+        assert summary is not None
+        assert summary.imported == hours
+        assert CandleRepository(db).count() == hours
+
     def test_empty_range_is_skipped(self, db):
         backfiller = GapBackfiller(db, lambda product_id, timeframe: hourly_fetch)
         assert asyncio.run(backfiller.backfill("BTC-USD", "1h", START, START)) is None

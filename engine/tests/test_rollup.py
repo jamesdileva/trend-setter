@@ -192,6 +192,38 @@ class TestHourlyRollup:
             repo.get_range("BTC-USD", "ONE_DAY", day2, day2 + timedelta(days=1)) == []
         )
 
+    def test_daily_hole_older_than_a_week_bucket_window_is_repaired(self, db):
+        # Sprint 30 regression: Dec 2026 incident — a ONE_DAY hole 5 days
+        # old (later buckets already stored) must still be revisited.
+        repo = CandleRepository(db)
+        base = datetime(2026, 11, 1, 0, tzinfo=UTC)
+        # Days 0..9 complete except day 5 missing its last 5m candle.
+        for day in range(10):
+            day_start = base + timedelta(days=day)
+            count = 288 if day != 5 else 287
+            fives = [
+                five_minute_candle(day_start + timedelta(minutes=5 * i))
+                for i in range(count)
+            ]
+            repo.upsert_many(fives, source="exchange")
+        service = HourlyRollupService(db)
+        service.rollup("BTC-USD", target_granularity="ONE_DAY")
+        day5 = base + timedelta(days=5)
+        assert (
+            repo.get_range("BTC-USD", "ONE_DAY", day5, day5 + timedelta(days=1)) == []
+        )
+        # Backfill the missing sub-candle; next cycle must repair day 5
+        # even though days 6-9 were stored after it.
+        repo.upsert_many(
+            [five_minute_candle(day5 + timedelta(minutes=5 * 287))],
+            source="exchange",
+        )
+        service.rollup("BTC-USD", target_granularity="ONE_DAY")
+        repaired = repo.get_range(
+            "BTC-USD", "ONE_DAY", day5, day5 + timedelta(days=1)
+        )
+        assert len(repaired) == 1 and repaired[0].is_complete is True
+
     def test_non_multiple_targets_store_nothing(self, db):
         repo = CandleRepository(db)
         hour = datetime(2026, 11, 16, 14, tzinfo=UTC)

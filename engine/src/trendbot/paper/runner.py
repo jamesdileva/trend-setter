@@ -24,14 +24,21 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from trendbot.application.strategy_engine import StrategyEngine
 from trendbot.backtesting.assumptions import FILL_MODEL_LIMIT_TOUCH, FeeAssumptions
+from trendbot.database.repositories import CandleRepository, EngineEventRepository
 from trendbot.database.session import Database
 from trendbot.exchange.fake import FakeExchangeAdapter
-from trendbot.market_data.granularity import granularity_for_timeframe
+from trendbot.market_data.granularity import (
+    bucket_floor,
+    granularity_for_timeframe,
+    granularity_seconds,
+)
+from trendbot.market_data.importer import CandleImporter
 from trendbot.market_data.rollup import DERIVABLE_TARGETS, HourlyRollupService
+from trendbot.market_data.source import build_fetch_page
 from trendbot.notifications import NotificationService
 from trendbot.paper.engine import PaperStatus, PaperTradingEngine
 from trendbot.strategies.config import DONCHIAN_STRATEGY_NAME, STRATEGY_NAME
@@ -58,6 +65,7 @@ class PaperLoopRunner:
         poll_seconds: float = 2.0,
         now_provider: Callable[[], datetime] | None = None,
         assumptions: FeeAssumptions | None = None,
+        native_bucket_backfill: bool = True,
     ) -> None:
         self._database = database
         self._strategy_engine = StrategyEngine(database)
@@ -79,6 +87,9 @@ class PaperLoopRunner:
         self._assumptions = assumptions or FeeAssumptions(
             fill_model=FILL_MODEL_LIMIT_TOUCH
         )
+        # Sprint 30: native-bucket backfill is on in production; tests
+        # driving synthetic cycles disable it (no network in unit tests).
+        self._native_bucket_backfill = native_bucket_backfill
         self.status = status or PaperStatus()
         # Sprint 21/27: one engine (and status) per (account, product).
         # ``self._engine`` remains as the EMA-primary alias for
@@ -112,13 +123,77 @@ class PaperLoopRunner:
     def stop(self) -> None:
         self._stop_requested = True
 
+    def _backfill_missing_buckets(self, product_id: str, target: str) -> None:
+        """Fetch native candles for derived buckets the 5m rollup cannot form.
+
+        Coinbase occasionally has holes in its own 5-minute series; the
+        rollup (correctly) refuses to fabricate those buckets, but the
+        native 1h/1d candles exist. Backfill only the missing buckets in
+        the last 7 days (≤7 per cycle), best-effort with event logging.
+        """
+        seconds = granularity_seconds(target)
+        now = datetime.now(UTC)
+        horizon = now - timedelta(days=7)
+        repo = CandleRepository(self._database)
+        stored = {
+            c.start_time
+            for c in repo.get_range(product_id, target, horizon, now)
+            if c.is_complete
+        }
+        missing: list[datetime] = []
+        bucket = bucket_floor(horizon, seconds)
+        last = bucket_floor(now - timedelta(seconds=seconds), seconds)
+        while bucket <= last:
+            if bucket not in stored:
+                missing.append(bucket)
+            bucket += timedelta(seconds=seconds)
+        missing = [b for b in missing if b < now][:7]
+        if not missing:
+            return
+        timeframe = {
+            "FIFTEEN_MINUTE": "15m",
+            "ONE_HOUR": "1h",
+            "FOUR_HOUR": "4h",
+            "ONE_DAY": "1d",
+        }[target]
+        try:
+            fetch = build_fetch_page(self._database, product_id, timeframe)
+            for bucket_start in missing:
+                CandleImporter(self._database).import_history(
+                    fetch_page=fetch,
+                    product_id=product_id,
+                    timeframe=timeframe,
+                    start=bucket_start,
+                    end=bucket_start + timedelta(seconds=seconds),
+                )
+        except Exception as exc:  # noqa: BLE001 - loop must survive
+            self._record_runner_event(
+                "native_bucket_backfill_failed",
+                f"Native {timeframe} backfill failed for {product_id}: {exc or repr(exc)}",
+            )
+
+    def _record_runner_event(self, event_type: str, message: str) -> None:
+        try:
+            EngineEventRepository(self._database).append(
+                event_type=event_type,
+                component="paper_loop",
+                message=message,
+                dedupe_key=None,
+            )
+        except Exception:  # noqa: BLE001 - events are best-effort
+            pass
+
     def cycle(self) -> str | None:
         """One unit of work: rollup + per-product config sync + processing."""
         # Derive every live timeframe from the 5-minute feed (Sprint 18):
         # 15m/1h/4h/1d all have data whatever the saved configs ask for.
+        # Sprint 30: buckets that still cannot form (Coinbase-side 5m
+        # holes — REST has no 5m candles there) are backfilled natively.
         for product_id in self._products:
             for target in DERIVABLE_TARGETS:
                 self._rollup.rollup(product_id, target_granularity=target)
+                if self._native_bucket_backfill:
+                    self._backfill_missing_buckets(product_id, target)
 
         # Clear last cycle's per-product config errors; re-added below.
         for key in [k for k in self.status.details if k.startswith("config_error")]:

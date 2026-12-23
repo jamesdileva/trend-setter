@@ -85,6 +85,7 @@ def make_runner(db, notifier=None, clock=None) -> PaperLoopRunner:
         products=("BTC-USD",),
         now_provider=(lambda: clock["now"]) if clock else None,
         assumptions=FeeAssumptions(),
+        native_bucket_backfill=False,
     )
 
 
@@ -400,6 +401,7 @@ class TestDonchianRunner:
             products=("BTC-USD",),
             now_provider=lambda: clock["now"],
             assumptions=FeeAssumptions(),
+            native_bucket_backfill=False,
         )
         TestMultiProduct.add_upto(db, "BTC-USD", 50)
         runner.cycle()
@@ -459,6 +461,7 @@ class TestMultiProduct:
             products=("BTC-USD", "ETH-USD"),
             now_provider=lambda: clock["now"],
             assumptions=FeeAssumptions(),
+            native_bucket_backfill=False,
         )
         for count in (50, 51, 52):
             clock["now"] = START + count * HOURLY
@@ -486,6 +489,7 @@ class TestMultiProduct:
             products=("BTC-USD", "ETH-USD"),
             now_provider=lambda: clock["now"],
             assumptions=FeeAssumptions(),
+            native_bucket_backfill=False,
         )
         self.add_upto(db, "BTC-USD", 50)
         runner.cycle()
@@ -510,9 +514,58 @@ class TestMultiProduct:
             products=("BTC-USD", "ETH-USD"),
             now_provider=lambda: clock["now"],
             assumptions=FeeAssumptions(),
+            native_bucket_backfill=False,
         )
         self.add_upto(db, "BTC-USD", 50)
         runner.cycle()
         assert set(runner._engines) == {("paper", "BTC-USD")}
         assert "config_error:ETH-USD" in runner.status.details
         assert runner.status.running is True
+
+
+class TestNativeBucketBackfill:
+    """Sprint 30: buckets unformable from 5m (exchange-side 5m holes)
+    are backfilled natively so decisions are not blocked."""
+
+    def test_missing_daily_bucket_is_fetched_natively(self, db, monkeypatch):
+        from decimal import Decimal as D
+
+        from trendbot.exchange.coinbase_rest import CandlePage
+        from trendbot.market_data.candles import Candle as C
+
+        fetched: list[tuple] = []
+
+        def fake_fetch(database, product_id, timeframe):
+            def fetch(w_start, w_end):
+                fetched.append((product_id, timeframe, w_start, w_end))
+                return CandlePage(
+                    candles=[
+                        C(
+                            product_id=product_id,
+                            granularity="ONE_DAY",
+                            start_time=w_start,
+                            open=D(100),
+                            high=D(101),
+                            low=D(99),
+                            close=D(100),
+                            volume=D(1),
+                        )
+                    ],
+                    rejected_reasons=[],
+                )
+
+            return fetch
+
+        monkeypatch.setattr("trendbot.paper.runner.build_fetch_page", fake_fetch)
+        runner = PaperLoopRunner(
+            db, products=("BTC-USD",), assumptions=FeeAssumptions()
+        )
+        runner._backfill_missing_buckets("BTC-USD", "ONE_DAY")
+        assert fetched, "native daily fetch should be attempted for missing buckets"
+        stored = CandleRepository(db).get_range(
+            "BTC-USD",
+            "ONE_DAY",
+            fetched[0][2],
+            fetched[0][3],
+        )
+        assert len(stored) >= 1

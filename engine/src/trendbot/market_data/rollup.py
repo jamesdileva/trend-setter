@@ -40,9 +40,12 @@ MAX_STORED_PER_CYCLE = 48
 MAX_CATCHUP_HOURS = MAX_STORED_PER_CYCLE  # historical alias (per-call cap)
 # Audit D-1: how far back each cycle looks for buckets skipped while their
 # 5-minute sub-candles were missing (bounded so the scan stays cheap).
-# Counted in target buckets: 72 hours for ONE_HOUR, 72 days for ONE_DAY.
+# Counted in target buckets: 72 hours for ONE_HOUR, 72 days for ONE_DAY —
+# plus a 7-day floor (Sprint 30) so recent holes are always revisited
+# regardless of target granularity.
 RESCAN_BUCKETS = 72
 RESCAN_HOURS = RESCAN_BUCKETS  # historical alias
+RESCAN_MIN_DAYS = 7
 
 
 class HourlyRollupService:
@@ -94,7 +97,14 @@ class HourlyRollupService:
         if latest_stored is None:
             first_candidate = oldest_bucket
         else:
-            rescan_start = latest_stored - timedelta(seconds=RESCAN_BUCKETS * target_seconds)
+            # Sprint 30: lookback is max(72 buckets, 7 days) so a hole a
+            # few days old is revisited even for coarse targets whose
+            # later buckets were stored meanwhile (Dec 2026 incident).
+            lookback_seconds = max(
+                RESCAN_BUCKETS * target_seconds,
+                RESCAN_MIN_DAYS * 24 * 3600,
+            )
+            rescan_start = latest_stored - timedelta(seconds=lookback_seconds)
             first_candidate = max(oldest_bucket, rescan_start)
         # The newest derivable bucket is the one containing the newest
         # complete 5-minute candle — but only when that bucket already has
